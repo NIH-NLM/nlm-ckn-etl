@@ -29,6 +29,7 @@ rdflib = ">=7.0"
 scanpy = ">=1.10"
 scikit-misc = ">=0.3"
 greenlet = "^3.5.0"
+structlog = ">=24.1"
 
 [tool.poetry.group.dev.dependencies]
 ruff = ">=0.15.5"
@@ -51,6 +52,11 @@ exclude = [
     "dist",
     "venv",
 ]
+
+[tool.ruff.lint]
+# A print bypasses the structured log; see docs/logging-conventions.md.
+# The demos and the validator's own output carry a noqa.
+extend-select = ["T20"]
 
 [build-system]
 requires = ["poetry-core"]

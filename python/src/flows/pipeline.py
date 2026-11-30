@@ -79,24 +79,30 @@ import tempfile
 import os
 import re
 import shutil
-import subprocess
+import statistics
 import tarfile
+import time
+import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
 
 import docker as docker_sdk
-from prefect import flow, get_run_logger, task
+import structlog
+from prefect import flow, task
 
 import _common as _common_mod
 from _common import (
     ARANGO_DB_HOME,
+    ARANGO_DB_HOST,
     ARANGO_DB_HOST_HOME,
     ARANGO_DB_IS_LOCAL,
     ARANGO_DB_PORT,
     ARANGO_DB_SCHEME,
     ARANGO_DB_VOLUME_NAME,
+    CHILD_COUNTS,
     CLASSPATH,
     DEFAULT_JAVA_OPTS,
     REPO_ROOT,
@@ -105,10 +111,14 @@ from _common import (
     _arango_env,
     _external_dir,
     _find_free_port,
+    _fetch_code_hash,
+    _fields,
+    _git_commit,
     _get_arangodb_id,
     _get_or_create_arango_password,
     _jar_key,
     _parse_s3_url,
+    _run_logged,
     _run_python_script,
     _s3_download_tar,
     _s3_sync,
@@ -119,32 +129,136 @@ from _common import (
     validate_external_files,
 )
 
+_events = structlog.get_logger(__name__)
+
+# arangodump/arangorestore output kept at DEBUG is cut to this many characters.
+_MAX_TOOL_OUTPUT = 32_768
+# Larger than ``{"tuples": []}`` as write_tuples indents it (22 bytes).
+_EMPTY_TUPLE_FILE_MAX_BYTES = 256
+_ERROR_LINE = re.compile(r"\bERROR\b")
+# A tuple file is an outlier when it is smaller than this fraction of the median
+# of its family (the files sharing its name up to the first ``_`` or ``-``, such
+# as the per-dataset ``results_*`` files), and the family has at least
+# ``_OUTLIER_MIN_FAMILY`` files, so a lone file such as ``gene.json`` has no peers.
+_OUTLIER_FRACTION = 0.1
+_OUTLIER_MIN_FAMILY = 3
+
+
+def _ms(started: float) -> int:
+    """Return the whole milliseconds elapsed since ``started`` (monotonic)."""
+    return int((time.monotonic() - started) * 1000)
+
+
+def _dir_bytes(path: Path) -> int:
+    """Return the total size in bytes of the files under ``path`` (0 if absent)."""
+    path = Path(path)
+    if not path.is_dir():
+        return 0
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+@contextmanager
+def _phase(name: str, summary: dict, **fields):
+    """Log ``phase_started`` and ``phase_finished`` around a pipeline phase.
+
+    Binds ``phase`` for every line logged inside and records the phase in
+    ``summary`` (``phase`` is the one in progress, ``durations`` the finished
+    ones, ``phases`` what each reported).  Yields a dict the caller fills with
+    the counts to add to ``phase_finished``; the totals the phase's child
+    processes logged (``loads``, ``database_totals``) are added to it.  No ``phase_finished`` is logged if the body raises; the
+    flow logs ``run_failed`` instead.
+    """
+    started = time.monotonic()
+    summary["phase"] = name
+    CHILD_COUNTS.take(name)  # totals left by an earlier run that failed in this phase
+    _events.info("phase_started", phase=name, **fields)
+    finish: dict = {}
+    with structlog.contextvars.bound_contextvars(phase=name):
+        yield finish
+    duration_ms = _ms(started)
+    finish.update(CHILD_COUNTS.take(name))
+    summary["durations"][name] = duration_ms
+    summary["phases"][name] = {"duration_ms": duration_ms, **fields, **finish}
+    summary["phase"] = None
+    _events.info("phase_finished", phase=name, duration_ms=duration_ms, **fields, **finish)
+
+
+def _failing_task(exc: BaseException) -> str | None:
+    """Return the name of the innermost function in this module on ``exc``'s stack.
+
+    For an error raised inside a task this is the task's function, so
+    ``run_failed`` can say which task failed.
+    """
+    name = None
+    for frame, _ in traceback.walk_tb(exc.__traceback__):
+        if frame.f_code.co_filename == __file__:
+            name = frame.f_code.co_name
+    return name
+
+
+def _log_source_versions(run_name: str) -> None:
+    """Log ``source_versions_resolved`` for each source that recorded a version.
+
+    Reads ``fetch-status.json``, which ``DataFetcher.py`` writes.  Logs nothing
+    for a source without a ``source_version``.
+    """
+    status_path = _external_dir(run_name) / "fetch-status.json"
+    if not status_path.exists():
+        return
+    try:
+        status = json.loads(status_path.read_text())
+    except Exception as exc:
+        _events.warning(
+            "fetch_status_unreadable",
+            path=status_path.name,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return
+    if not isinstance(status, dict):
+        _events.warning(
+            "fetch_status_unreadable",
+            path=status_path.name,
+            error_type="TypeError",
+            error=f"expected a JSON object, got {type(status).__name__}",
+        )
+        return
+    for source, entry in status.items():
+        if isinstance(entry, dict) and entry.get("source_version"):
+            _events.info(
+                "source_versions_resolved",
+                source=source,
+                source_version=entry["source_version"],
+            )
+
+
 # ── Tasks ──────────────────────────────────────────────────────────────────
 
 
 @task(name="stop-arangodb", log_prints=True)
 def stop_arangodb() -> None:
     """Stop and remove the running ArangoDB container, if any."""
-    logger = get_run_logger()
     try:
         client = docker_sdk.from_env()
-    except docker_sdk.errors.DockerException:
-        logger.info("Docker daemon unreachable — nothing to stop")
+    except docker_sdk.errors.DockerException as exc:
+        _events.warning(
+            "docker_unreachable", error_type=type(exc).__name__, error=str(exc)
+        )
         return
     containers = client.containers.list(filters={"name": "arangodb"}, all=True)
-    if not containers:
-        logger.info("No ArangoDB container found")
-        return
     for container in containers:
-        logger.info(
-            f"Stopping/removing ArangoDB container {container.short_id} (status={container.status})"
-        )
-        if container.status == "running":
+        status = container.status
+        if status == "running":
             container.stop()
         container.remove()
+        _events.info(
+            "arangodb_container_removed",
+            container_id=container.short_id,
+            status=status,
+        )
 
 
-def _wipe_arangodb_data(arango_db_home: str, logger) -> None:
+def _wipe_arangodb_data(arango_db_home: str) -> None:
     """Remove all persisted ArangoDB data so the next start initialises fresh.
 
     For bind-mount volumes, removes the local directory.
@@ -160,18 +274,27 @@ def _wipe_arangodb_data(arango_db_home: str, logger) -> None:
             try:
                 vol = client.volumes.get(volume_source)
                 vol.remove(force=True)
-                logger.info(f"Removed named ArangoDB volume: {volume_source}")
-            except docker_sdk.errors.NotFound:
-                logger.info(
-                    f"Named ArangoDB volume not found, nothing to remove: {volume_source}"
+                _events.info(
+                    "arangodb_data_wiped", kind="named_volume", volume=volume_source
                 )
-        except docker_sdk.errors.DockerException as e:
-            logger.warning(f"Could not remove named volume {volume_source}: {e}")
+            except docker_sdk.errors.NotFound:
+                pass  # nothing to remove
+        except docker_sdk.errors.DockerException as exc:
+            # Log and continue: a stale volume keeps the old root password and
+            # causes a 401 when the next container starts.
+            _events.warning(
+                "arangodb_volume_removal_failed",
+                volume=volume_source,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
     else:
         arango_home = Path(volume_source)
         if arango_home.exists():
-            logger.info(f"Wiping ArangoDB data dir: {arango_home}")
             shutil.rmtree(arango_home)
+            _events.info(
+                "arangodb_data_wiped", kind="bind_mount", path=str(arango_home)
+            )
 
 
 def _arangodb_volume_source(arango_db_home: str) -> tuple[str, bool]:
@@ -258,31 +381,35 @@ def start_arangodb(arango_db_home: str, arango_db_password: str) -> int:
     - Running inside a container → named volume ``nlm-ckn-arangodb-data``.
     - Direct host execution → bind-mount ``arango_db_home``.
     """
-    logger = get_run_logger()
-    if _get_arangodb_id():
-        logger.info("ArangoDB container already running")
+    existing_id = _get_arangodb_id()
+    if existing_id:
         client = docker_sdk.from_env()
+        port = ARANGO_DB_PORT
         try:
-            container = client.containers.get(_get_arangodb_id())
+            container = client.containers.get(existing_id)
             ports = container.ports.get("8529/tcp")
             if ports:
-                return int(ports[0]["HostPort"])
-        except Exception:
-            pass
-        return ARANGO_DB_PORT
+                port = int(ports[0]["HostPort"])
+        except Exception as exc:
+            # Fall back to the default port, but say so: a wrong port shows up
+            # later as an unexplained connection failure.
+            _events.warning(
+                "arangodb_port_lookup_failed",
+                container_id=existing_id,
+                port=port,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+        _events.info("arangodb_container_reused", container_id=existing_id, port=port)
+        return port
 
     arango_db_port = _find_free_port()
     volume_source, is_named_volume = _arangodb_volume_source(arango_db_home)
-    if is_named_volume:
-        logger.info(
-            f"Starting ArangoDB (named volume={volume_source}, port={arango_db_port})"
-        )
-        volumes = {volume_source: {"bind": "/var/lib/arangodb3", "mode": "rw"}}
-    else:
+    if not is_named_volume:
         Path(volume_source).mkdir(parents=True, exist_ok=True)
-        logger.info(f"Starting ArangoDB (home={volume_source}, port={arango_db_port})")
-        volumes = {volume_source: {"bind": "/var/lib/arangodb3", "mode": "rw"}}
+    volumes = {volume_source: {"bind": "/var/lib/arangodb3", "mode": "rw"}}
 
+    started = time.monotonic()
     client = docker_sdk.from_env()
     client.containers.run(
         "arangodb",
@@ -292,12 +419,18 @@ def start_arangodb(arango_db_home: str, arango_db_password: str) -> int:
         ports={"8529/tcp": arango_db_port},
         volumes=volumes,
     )
-    logger.info(f"ArangoDB container started on port {arango_db_port}")
+    _events.info(
+        "arangodb_container_started",
+        port=arango_db_port,
+        volume_kind="named_volume" if is_named_volume else "bind_mount",
+        duration_ms=_ms(started),
+    )
     # Wait until the server accepts authenticated connections before returning;
     # callers (dump/restore) connect immediately and a fresh data dir takes
     # several seconds to initialise.
+    started = time.monotonic()
     _wait_for_arangodb_ready(arango_db_port, arango_db_password)
-    logger.info("ArangoDB is accepting connections")
+    _events.info("arangodb_ready", port=arango_db_port, duration_ms=_ms(started))
     return arango_db_port
 
 
@@ -311,12 +444,19 @@ def require_arangodb() -> None:
 
     Local mode: raises ``RuntimeError`` if no ArangoDB container is running.
     """
-    logger = get_run_logger()
     if not ARANGO_DB_IS_LOCAL:
-        logger.info(f"Remote ArangoDB mode: {arango_db_url()}")
+        _events.info(
+            "arangodb_endpoint_resolved",
+            mode="remote",
+            scheme=ARANGO_DB_SCHEME,
+            host=ARANGO_DB_HOST,
+            port=ARANGO_DB_PORT,
+        )
         if ARANGO_DB_SCHEME == "http":
-            logger.warning(
-                "ARANGO_DB_SCHEME=http: root credentials go to a remote host unencrypted"
+            _events.warning(
+                "arangodb_insecure_scheme",
+                reason="unencrypted_credentials",
+                host=ARANGO_DB_HOST,
             )
         return
     cid = _get_arangodb_id()
@@ -325,7 +465,13 @@ def require_arangodb() -> None:
             "ArangoDB container is not running. "
             "Start it first or run the ontology stage."
         )
-    logger.info(f"Local ArangoDB container: {cid}")
+    _events.info(
+        "arangodb_endpoint_resolved",
+        mode="local",
+        host=ARANGO_DB_HOST,
+        port=ARANGO_DB_PORT,
+        container_id=cid,
+    )
 
 
 @task(name="ensure-jar", log_prints=True)
@@ -348,42 +494,35 @@ def ensure_jar() -> str:
         key the baseline arangodump in S3 so the dump and the JAR that
         produced it are always stored together.
     """
-    logger = get_run_logger()
+    started = time.monotonic()
     jar = REPO_ROOT / CLASSPATH
-    if jar.exists():
-        logger.info(
-            f"JAR already present: {jar.relative_to(REPO_ROOT)} ({jar.stat().st_size:,} bytes)"
-        )
+
+    def _resolved(source: str) -> str:
         jar_key = _jar_key()
-        logger.info(f"JAR key: {jar_key}")
+        _events.info(
+            "jar_resolved",
+            source=source,
+            bytes=jar.stat().st_size,
+            jar_key=jar_key,
+            duration_ms=_ms(started),
+        )
         return jar_key
 
+    if jar.exists():
+        return _resolved("cache")
+
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — building JAR locally with Maven")
-        subprocess.run(
-            ["mvn", "clean", "package", "-DskipTests"],
-            check=True,
-            cwd=REPO_ROOT,
-        )
+        _run_logged(["mvn", "clean", "package", "-DskipTests"], cwd=REPO_ROOT)
         if not jar.exists():
             raise FileNotFoundError(f"Maven build succeeded but JAR not found at {jar}")
-        jar_key = _jar_key()
-        logger.info(
-            f"JAR built: {jar.relative_to(REPO_ROOT)} ({jar.stat().st_size:,} bytes), key={jar_key}"
-        )
-        return jar_key
+        return _resolved("maven")
 
     jar.parent.mkdir(parents=True, exist_ok=True)
     s3_path = f"s3://{S3_BUCKET}/artifacts/{jar.name}"
-    logger.info(f"Downloading JAR from {s3_path}")
     boto3.client("s3").download_file(S3_BUCKET, f"artifacts/{jar.name}", str(jar))
     if not jar.exists():
         raise FileNotFoundError(f"JAR download from {s3_path} failed")
-    jar_key = _jar_key()
-    logger.info(
-        f"JAR downloaded: {jar.relative_to(REPO_ROOT)} ({jar.stat().st_size:,} bytes), key={jar_key}"
-    )
-    return jar_key
+    return _resolved("s3")
 
 
 def _java_cmd(
@@ -411,20 +550,30 @@ def download_ontologies(
     java_opts: str = DEFAULT_JAVA_OPTS,
 ) -> None:
     """Run OntologyDownloader to fetch OWL files into data/obo/."""
-    logger = get_run_logger()
-    logger.info(f"Downloading ontologies (gov.nih.nlm.OntologyDownloader, {java_opts})")
-    subprocess.run(
+    started = time.monotonic()
+    _run_logged(
         _java_cmd("gov.nih.nlm.OntologyDownloader", arango_db_password, java_opts),
-        check=True,
+        phase="ontology",
         cwd=REPO_ROOT,
         env={**os.environ, **_arango_env(arango_db_password)},
     )
     owl_files = list((REPO_ROOT / "data" / "obo").glob("*.owl"))
     if not owl_files:
+        _events.error(
+            "ontologies_download_failed",
+            phase="ontology",
+            reason="no_owl_files",
+            path="data/obo",
+        )
         raise FileNotFoundError(
             "No OWL files found in data/obo/ after OntologyDownloader"
         )
-    logger.info(f"Downloaded {len(owl_files)} OWL file(s) to data/obo/")
+    _events.info(
+        "ontologies_downloaded",
+        phase="ontology",
+        records_out=len(owl_files),
+        duration_ms=_ms(started),
+    )
 
 
 @task(name="slim-ontologies", log_prints=True)
@@ -452,15 +601,12 @@ def slim_ontologies(
     drops taxon-constraint relations, so non-human taxa and those relations do
     not reach the graph.
     """
-    logger = get_run_logger()
-    logger.info(f"Slimming ontologies (gov.nih.nlm.OntologySlimmer, {java_opts})")
-    subprocess.run(
+    _run_logged(
         _java_cmd("gov.nih.nlm.OntologySlimmer", arango_db_password, java_opts),
-        check=True,
+        phase="ontology",
         cwd=REPO_ROOT,
         env={**os.environ, **_arango_env(arango_db_password)},
     )
-    logger.info("Ontologies slimmed")
 
 
 @task(name="build-ontology-graph", log_prints=True)
@@ -469,17 +615,12 @@ def build_ontology_graph(
     java_opts: str = DEFAULT_JAVA_OPTS,
 ) -> None:
     """Run OntologyGraphBuilder to load OWL triples into ArangoDB."""
-    logger = get_run_logger()
-    logger.info(
-        f"Building ontology graph (gov.nih.nlm.OntologyGraphBuilder, {java_opts})"
-    )
-    subprocess.run(
+    _run_logged(
         _java_cmd("gov.nih.nlm.OntologyGraphBuilder", arango_db_password, java_opts),
-        check=True,
+        phase="ontology",
         cwd=REPO_ROOT,
         env={**os.environ, **_arango_env(arango_db_password)},
     )
-    logger.info("Ontology graph built")
 
 
 @task(name="dump-arangodb", log_prints=True)
@@ -503,13 +644,13 @@ def dump_arangodb(
     arango_db_password:
         ArangoDB root password.
     label:
-        Human-readable label used in log messages (e.g. ``"baseline"``).
+        Value of the ``dump_label`` log field (e.g. ``"baseline"``); defaults
+        to the dump directory name.
     """
-    logger = get_run_logger()
+    started = time.monotonic()
     dump_dir = Path(dump_dir)
     dump_dir.mkdir(parents=True, exist_ok=True)
-    tag = f" ({label})" if label else ""
-    logger.info(f"Dumping ArangoDB → {dump_dir.relative_to(REPO_ROOT)}{tag}")
+    dump_label = label or dump_dir.name
 
     container_out = f"/tmp/{dump_dir.name}"
     client = docker_sdk.from_env()
@@ -525,10 +666,20 @@ def dump_arangodb(
             "--all-databases=true",
         ]
     )
+    output = result.output.decode(errors="replace")
     if result.exit_code != 0:
-        raise RuntimeError(
-            f"arangodump failed (exit {result.exit_code}):\n{result.output.decode()}"
+        _events.error(
+            "arangodump_failed",
+            dump_label=dump_label,
+            reason="nonzero_exit",
+            rc=result.exit_code,
+            duration_ms=_ms(started),
+            output=output[-_MAX_TOOL_OUTPUT:],
         )
+        raise RuntimeError(f"arangodump failed (exit {result.exit_code}):\n{output}")
+    _events.debug(
+        "arangodump_output", dump_label=dump_label, output=output[-_MAX_TOOL_OUTPUT:]
+    )
 
     stream, _ = container.get_archive(container_out)
     with tempfile.TemporaryFile() as tmp:
@@ -543,8 +694,15 @@ def dump_arangodb(
                 member.name = str(Path(*parts[1:]))
                 tar.extract(member, dump_dir)
 
-    dump_files = list(dump_dir.glob("*"))
-    logger.info(f"Dump complete{tag}: {len(dump_files)} file(s) in {dump_dir.name}/")
+    dump_files = [f for f in dump_dir.rglob("*") if f.is_file()]
+    _events.info(
+        "arangodump_finished",
+        dump_label=dump_label,
+        file_count=len(dump_files),
+        bytes=sum(f.stat().st_size for f in dump_files),
+        rc=result.exit_code,
+        duration_ms=_ms(started),
+    )
 
 
 @task(name="export-graphs-and-analyzers", log_prints=True)
@@ -585,7 +743,6 @@ def export_graphs_and_analyzers(
     import base64
     import urllib.request
 
-    logger = get_run_logger()
     dump_dir = Path(dump_dir)
     failures: list[str] = []
 
@@ -606,6 +763,7 @@ def export_graphs_and_analyzers(
 
     for db in sorted(databases):
         db_dir = dump_dir / db
+        graph_count = analyzer_count = None
 
         try:
             data = _get(f"/_db/{db}/_api/gharial")
@@ -616,9 +774,15 @@ def export_graphs_and_analyzers(
             (db_dir / "ckn-graphs.ndjson").write_text(
                 "".join(json.dumps(g) + "\n" for g in graphs)
             )
-            logger.info(f"Exported {len(graphs)} graph(s) → {db}/ckn-graphs.ndjson")
+            graph_count = len(graphs)
         except Exception as exc:
-            logger.error(f"Could not export graphs for {db}: {exc}")
+            _events.error(
+                "graph_sidecar_export_failed",
+                database=db,
+                kind="graphs",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             failures.append(f"graphs for {db}")
 
         try:
@@ -628,12 +792,24 @@ def export_graphs_and_analyzers(
             (db_dir / "ckn-analyzers.ndjson").write_text(
                 "".join(json.dumps(a) + "\n" for a in analyzers)
             )
-            logger.info(
-                f"Exported {len(analyzers)} analyzer(s) → {db}/ckn-analyzers.ndjson"
-            )
+            analyzer_count = len(analyzers)
         except Exception as exc:
-            logger.error(f"Could not export analyzers for {db}: {exc}")
+            _events.error(
+                "graph_sidecar_export_failed",
+                database=db,
+                kind="analyzers",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             failures.append(f"analyzers for {db}")
+
+        if graph_count is not None and analyzer_count is not None:
+            _events.info(
+                "graph_sidecars_exported",
+                database=db,
+                graph_count=graph_count,
+                analyzer_count=analyzer_count,
+            )
 
     if failures:
         raise RuntimeError(f"Could not export {', '.join(failures)}")
@@ -670,7 +846,6 @@ def import_graphs_from_sidecar(dump_dir: Path, arango_db_password: str) -> None:
     import urllib.error
     import urllib.request
 
-    logger = get_run_logger()
     dump_dir = Path(dump_dir)
     failures: list[str] = []
 
@@ -713,19 +888,23 @@ def import_graphs_from_sidecar(dump_dir: Path, arango_db_password: str) -> None:
             try:
                 with urllib.request.urlopen(req, timeout=_ARANGO_TIMEOUT) as resp:
                     resp.read()
-                logger.info(f"Recreated graph {db}/{name}")
+                _events.info("graph_recreated", database=db, graph=name)
             except urllib.error.HTTPError as exc:
                 if exc.code == 409:
-                    logger.info(f"Graph {db}/{name} already exists — skipping")
+                    _events.info("graph_already_present", database=db, graph=name)
                 else:
                     detail = exc.read().decode(errors="ignore")
-                    logger.error(
-                        f"Could not recreate graph {db}/{name}: {exc} {detail}"
+                    _events.error(
+                        "graph_recreate_failed",
+                        database=db,
+                        graph=name,
+                        reason="http_error",
+                        status_code=exc.code,
+                        error=detail[:500],
                     )
                     failures.append(f"{db}/{name}")
     if failures:
         raise RuntimeError(f"Could not recreate graph(s): {', '.join(failures)}")
-    logger.info("Graph sidecar import complete")
 
 
 @task(name="restore-arangodb", log_prints=True)
@@ -746,14 +925,13 @@ def restore_arangodb(
     arango_db_password:
         ArangoDB root password.
     """
-    logger = get_run_logger()
+    started = time.monotonic()
     dump_dir = Path(dump_dir)
     if not dump_dir.is_dir():
         raise FileNotFoundError(
             f"Baseline dump not found: {dump_dir}\n"
             "Run the ontology stage first (--run-ontology) to create it."
         )
-    logger.info(f"Restoring ArangoDB from {dump_dir.relative_to(REPO_ROOT)}")
 
     container_in = f"/tmp/{dump_dir.name}"
     client = docker_sdk.from_env()
@@ -781,11 +959,37 @@ def restore_arangodb(
             "--create-database=true",
         ]
     )
+    output = result.output.decode(errors="replace")
     if result.exit_code != 0:
-        raise RuntimeError(
-            f"arangorestore failed (exit {result.exit_code}):\n{result.output.decode()}"
+        _events.error(
+            "arangorestore_failed",
+            dump_label=dump_dir.name,
+            reason="nonzero_exit",
+            rc=result.exit_code,
+            duration_ms=_ms(started),
+            output=output[-_MAX_TOOL_OUTPUT:],
         )
-    logger.info("ArangoDB restore complete")
+        raise RuntimeError(f"arangorestore failed (exit {result.exit_code}):\n{output}")
+    _events.debug(
+        "arangorestore_output",
+        dump_label=dump_dir.name,
+        output=output[-_MAX_TOOL_OUTPUT:],
+    )
+    error_lines = [line for line in output.splitlines() if _ERROR_LINE.search(line)]
+    if error_lines:
+        # arangorestore can report errors and still exit 0.
+        _events.warning(
+            "arangorestore_reported_errors",
+            dump_label=dump_dir.name,
+            error_lines=len(error_lines),
+            sample=error_lines[:3],
+        )
+    _events.info(
+        "arangorestore_finished",
+        dump_label=dump_dir.name,
+        rc=result.exit_code,
+        duration_ms=_ms(started),
+    )
 
 
 @task(name="validate-release-dir", log_prints=True)
@@ -803,7 +1007,6 @@ def validate_release_dir(run_name: str = "") -> None:
         Run name (selects ``data/results-<name>/``).  Defaults to
         ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
     run_name = run_name or os.getenv("CKN_RUN", "full")
     results_dir = REPO_ROOT / "data" / f"results-{run_name}"
 
@@ -828,10 +1031,7 @@ def validate_release_dir(run_name: str = "") -> None:
             "The release zip is missing the HuBMAP URL list."
         )
 
-    logger.info(
-        f"Release dir OK: {results_dir.name}/ — "
-        f"{len(nsforest_files)} NSForest result file(s), hubmap_urls.txt present"
-    )
+    _events.info("release_dir_validated", records_out=len(nsforest_files))
 
 
 @task(name="sync-results-from-s3", log_prints=True)
@@ -853,17 +1053,13 @@ def sync_results_from_s3(run_name: str = "") -> None:
     run_name:
         Run name.  Defaults to ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping S3 sync (local mode)")
         return
     run_name = run_name or os.getenv("CKN_RUN", "full")
     results_dir = REPO_ROOT / "data" / f"results-{run_name}"
     results_dir.mkdir(parents=True, exist_ok=True)
     s3_src = f"s3://{S3_BUCKET}/runs/{run_name}/01-results/"
-    logger.info(f"Syncing {s3_src} → {results_dir.name}/")
-    _s3_sync(s3_src, str(results_dir))
-    logger.info("Release dir synced from S3")
+    _s3_sync(s3_src, str(results_dir), artifact="release_results")
 
 
 @task(name="write-tuples", log_prints=True)
@@ -879,13 +1075,13 @@ def write_tuples(arango_db_password: str, run_name: str = "") -> None:
         Run name passed as ``--run-name`` (selects ``data/results-<name>/``).
         Defaults to ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
-    logger.info("Writing all tuples (TupleWriterPipeline)")
     extra_args = ["--run-name", run_name] if run_name else None
     _run_python_script(
-        "TupleWriterPipeline.py", arango_db_password, extra_args=extra_args
+        "TupleWriterPipeline.py",
+        arango_db_password,
+        extra_args=extra_args,
+        phase="results",
     )
-    logger.info("All tuples written")
 
 
 @task(name="sync-tuples-to-s3", log_prints=True)
@@ -900,16 +1096,12 @@ def sync_tuples_to_s3(run_name: str = "") -> None:
         Run name (selects ``data/tuples-<name>/``).  Defaults to
         ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping S3 sync (local mode)")
         return
     run_name = run_name or os.getenv("CKN_RUN", "full")
     tuples_dir = REPO_ROOT / "data" / f"tuples-{run_name}"
     s3_dest = f"s3://{S3_BUCKET}/runs/{run_name}/05-tuples.tar.gz"
-    logger.info(f"Compressing and uploading {tuples_dir.name}/ → {s3_dest}")
-    _s3_upload_tar(tuples_dir, s3_dest)
-    logger.info("Tuples pushed to S3")
+    _s3_upload_tar(tuples_dir, s3_dest, artifact="tuples")
 
 
 @task(name="validate-tuple-files", log_prints=True)
@@ -922,16 +1114,73 @@ def validate_tuple_files(run_name: str = "") -> None:
         Run name (selects ``data/tuples-<name>/``).  Defaults to
         ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
     run_name = run_name or os.getenv("CKN_RUN", "full")
     tuples_dir = REPO_ROOT / "data" / f"tuples-{run_name}"
-    json_files = list(tuples_dir.glob("*.json"))
+    json_files = sorted(tuples_dir.glob("*.json"))
     if not json_files:
         raise FileNotFoundError(
             f"No JSON files in {tuples_dir.name}/ after tuple writers ran.\n"
             f"Ensure data/results-{run_name}/ contains NSForest results (results_ensg_*.csv)."
         )
-    logger.info(f"Tuple files: {len(json_files)} JSON file(s) in {tuples_dir.name}/")
+    sizes = {f.name: f.stat().st_size for f in json_files}
+    empty = set()
+    for name, size in sizes.items():
+        # A writer ran but produced no rows: an empty file, an empty JSON list,
+        # or the ``{"tuples": []}`` object that write_tuples writes.
+        if _tuple_file_is_empty(tuples_dir / name, size):
+            empty.add(name)
+            _events.warning("tuple_file_empty", file=name, bytes=size)
+    _warn_size_outliers(sizes, empty)
+    _events.info(
+        "tuple_files_validated", records_out=len(json_files), bytes=sum(sizes.values())
+    )
+
+
+def _warn_size_outliers(sizes: dict[str, int], empty: set[str]) -> None:
+    """Warn, as ``tuple_file_size_outlier``, for each file far smaller than its family.
+
+    Files in ``empty`` are left to ``tuple_file_empty``.  The file is kept and the run
+    goes on: a small file can be right, and this is only a prompt to look.
+    """
+    families: dict[str, dict[str, int]] = {}
+    for name, size in sizes.items():
+        if name in empty:
+            continue
+        family = re.split(r"[_.-]", name, maxsplit=1)[0]
+        families.setdefault(family, {})[name] = size
+    for family, members in sorted(families.items()):
+        if len(members) < _OUTLIER_MIN_FAMILY:
+            continue
+        median = statistics.median(members.values())
+        for name, size in sorted(members.items()):
+            if size < _OUTLIER_FRACTION * median:
+                _events.warning(
+                    "tuple_file_size_outlier",
+                    file=name,
+                    bytes=size,
+                    family=family,
+                    family_files=len(members),
+                    family_median_bytes=int(median),
+                )
+
+
+def _tuple_file_is_empty(path: Path, size: int) -> bool:
+    """Whether a tuple file holds no tuples.
+
+    Only files small enough to be empty are parsed, so a large file is never
+    read just to be counted.
+    """
+    if size <= 2:
+        return True
+    if size > _EMPTY_TUPLE_FILE_MAX_BYTES:
+        return False
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    if isinstance(data, dict):
+        return data.get("tuples") == []
+    return data == []
 
 
 @task(name="sync-baseline-dump-to-s3", log_prints=True)
@@ -942,14 +1191,10 @@ def sync_baseline_dump_to_s3(baseline_dump_dir: Path, jar_key: str) -> None:
     it, so Phase 2 always restores a dump that is compatible with the JAR
     currently in use.  No-op when ``S3_BUCKET`` is empty.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping baseline dump upload (local mode)")
         return
     s3_dest = f"s3://{S3_BUCKET}/baselines/{jar_key}/baseline-dump.tar.gz"
-    logger.info(f"Compressing and uploading baseline dump → {s3_dest}")
-    _s3_upload_tar(baseline_dump_dir, s3_dest)
-    logger.info(f"Baseline dump uploaded to S3 (jar_key={jar_key})")
+    _s3_upload_tar(baseline_dump_dir, s3_dest, artifact="baseline_dump")
 
 
 @task(name="sync-baseline-dump-from-s3", log_prints=True)
@@ -960,21 +1205,18 @@ def sync_baseline_dump_from_s3(baseline_dump_dir: Path, jar_key: str) -> None:
     that matches the JAR currently in use.  No-op when ``S3_BUCKET`` is empty
     or when the dump already exists locally.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping baseline dump restore (local mode)")
         return
     if Path(baseline_dump_dir).is_dir():
-        logger.info(
-            f"Baseline dump already present locally: {Path(baseline_dump_dir).name}/"
+        _events.info(
+            "artifact_cache_hit",
+            artifact="baseline_dump",
+            path=Path(baseline_dump_dir).name,
+            jar_key=jar_key,
         )
         return
     s3_src = f"s3://{S3_BUCKET}/baselines/{jar_key}/baseline-dump.tar.gz"
-    logger.info(
-        f"Downloading and extracting baseline dump from {s3_src} (jar_key={jar_key})"
-    )
-    _s3_download_tar(s3_src, Path(baseline_dump_dir))
-    logger.info("Baseline dump restored from S3")
+    _s3_download_tar(s3_src, Path(baseline_dump_dir), artifact="baseline_dump")
 
 
 @task(name="sync-results-dump-to-s3", log_prints=True)
@@ -988,14 +1230,10 @@ def sync_results_dump_to_s3(
     tuples.  Phase 3 restores this dump when archiving standalone.  No-op when
     ``S3_BUCKET`` is empty.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping results dump upload (local mode)")
         return
     s3_dest = f"s3://{S3_BUCKET}/results/{jar_key}/{run_name}/results-dump.tar.gz"
-    logger.info(f"Compressing and uploading results dump → {s3_dest}")
-    _s3_upload_tar(results_dump_dir, s3_dest)
-    logger.info(f"Results dump uploaded to S3 (jar_key={jar_key}, run={run_name})")
+    _s3_upload_tar(results_dump_dir, s3_dest, artifact="results_dump")
 
 
 @task(name="sync-results-dump-from-s3", log_prints=True)
@@ -1008,22 +1246,19 @@ def sync_results_dump_from_s3(
     dump matching the JAR and run currently in use.  No-op when ``S3_BUCKET`` is
     empty or when the dump already exists locally.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping results dump restore (local mode)")
         return
     if Path(results_dump_dir).is_dir():
-        logger.info(
-            f"Results dump already present locally: {Path(results_dump_dir).name}/"
+        _events.info(
+            "artifact_cache_hit",
+            artifact="results_dump",
+            path=Path(results_dump_dir).name,
+            jar_key=jar_key,
+            run_name=run_name,
         )
         return
     s3_src = f"s3://{S3_BUCKET}/results/{jar_key}/{run_name}/results-dump.tar.gz"
-    logger.info(
-        f"Downloading and extracting results dump from {s3_src} "
-        f"(jar_key={jar_key}, run={run_name})"
-    )
-    _s3_download_tar(s3_src, Path(results_dump_dir))
-    logger.info("Results dump restored from S3")
+    _s3_download_tar(s3_src, Path(results_dump_dir), artifact="results_dump")
 
 
 @task(name="build-results-graph", log_prints=True)
@@ -1033,18 +1268,13 @@ def build_results_graph(
     run_name: str = "",
 ) -> None:
     """Run ResultsGraphBuilder to load result tuples into ArangoDB."""
-    logger = get_run_logger()
     run_name = run_name or os.getenv("CKN_RUN", "full")
-    logger.info(
-        f"Building results graph (gov.nih.nlm.ResultsGraphBuilder, {java_opts})"
-    )
-    subprocess.run(
+    _run_logged(
         _java_cmd("gov.nih.nlm.ResultsGraphBuilder", arango_db_password, java_opts),
-        check=True,
+        phase="results",
         cwd=REPO_ROOT,
         env={**os.environ, **_arango_env(arango_db_password), "CKN_RUN": run_name},
     )
-    logger.info("Results graph built")
 
 
 @task(name="build-induced-subgraph", log_prints=True)
@@ -1056,13 +1286,9 @@ def build_induced_subgraph(
 
     Must run after ``build_results_graph`` and before ``create_analyzers_and_views``.
     """
-    logger = get_run_logger()
-    logger.info(
-        f"Building induced subgraph (gov.nih.nlm.InducedSubgraphBuilder, {java_opts})"
-    )
-    subprocess.run(
+    _run_logged(
         _java_cmd("gov.nih.nlm.InducedSubgraphBuilder", arango_db_password, java_opts),
-        check=True,
+        phase="archive",
         cwd=REPO_ROOT,
         env={
             **os.environ,
@@ -1073,7 +1299,6 @@ def build_induced_subgraph(
             "ARANGO_PHENOTYPE_GRAPH_NAME": "KN-Phenotypes-v2.0",
         },
     )
-    logger.info("Induced subgraph built")
 
 
 @task(name="create-analyzers-and-views", log_prints=True)
@@ -1087,7 +1312,7 @@ def create_analyzers_and_views(arango_db_password: str, database: str) -> None:
     subgraph is built (Phase 3).  Deletion of any pre-existing view/analyzers
     is best-effort so a freshly restored database is handled cleanly.
     """
-    logger = get_run_logger()
+    started = time.monotonic()
 
     # ArangoDbUtilities reads connection settings from the environment at call
     # time; export the same settings subprocesses get — the live port (assigned
@@ -1098,15 +1323,24 @@ def create_analyzers_and_views(arango_db_password: str, database: str) -> None:
     import ArangoDbUtilities as adb
 
     collection_maps = REPO_ROOT / "data" / "nlm-ckn-collection-maps.json"
-    logger.info(f"Creating analyzers and views in {database}")
     for delete_fn in (adb.delete_view, adb.delete_analyzers):
         try:
             delete_fn(database)
-        except Exception:
-            logger.info(f"Nothing to delete in {database}")
+        except Exception as exc:
+            # Usually nothing to delete.  Any other cause (network, auth) shows
+            # again, as an error, when the create calls below fail.
+            _events.debug(
+                "analyzers_delete_skipped",
+                database=database,
+                step=delete_fn.__name__,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
     adb.create_analyzers(database)
     adb.create_view(database, collection_maps_name=collection_maps)
-    logger.info(f"Analyzers and views created in {database}")
+    _events.info(
+        "analyzers_and_views_created", database=database, duration_ms=_ms(started)
+    )
 
 
 @task(name="promote-to-production", log_prints=True)
@@ -1143,11 +1377,10 @@ def promote_to_production(
         Run name (used to locate ``data/external-<name>/``).  Defaults to
         ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
     if not S3_BUCKET:
-        logger.info("S3_BUCKET not set — skipping production promotion (local mode)")
         return
 
+    started = time.monotonic()
     golden_dump_dir = Path(golden_dump_dir)
     if not golden_dump_dir.is_dir():
         raise FileNotFoundError(
@@ -1157,21 +1390,27 @@ def promote_to_production(
 
     run_name = run_name or os.getenv("CKN_RUN", "full")
     run_prefix = f"s3://{S3_BUCKET}/runs/{run_name}"
-    logger.info(f"Promoting artifacts to {run_prefix}/")
+    objects = 0
+    total_bytes = 0
 
     # Upload golden dump (06-golden-dump.tar.gz)
     s3_golden = f"{run_prefix}/06-golden-dump.tar.gz"
-    logger.info(f"Compressing and uploading golden dump → {s3_golden}")
-    _s3_upload_tar(golden_dump_dir, s3_golden)
+    stats = _s3_upload_tar(golden_dump_dir, s3_golden, artifact="golden")
+    objects += 1
+    total_bytes += stats["bytes"]
 
     # Snapshot OBO files into the run (03-obo.tar.gz)
     obo_dir = REPO_ROOT / "data" / "obo"
     if obo_dir.is_dir():
         s3_obo = f"{run_prefix}/03-obo.tar.gz"
-        logger.info(f"Compressing and uploading OBO files → {s3_obo}")
-        _s3_upload_tar(obo_dir, s3_obo)
+        stats = _s3_upload_tar(obo_dir, s3_obo, artifact="obo")
+        objects += 1
+        total_bytes += stats["bytes"]
     else:
-        logger.warning("data/obo/ not found — skipping OBO upload")
+        # Log and continue: the production promotion is incomplete without it.
+        _events.warning(
+            "artifact_upload_skipped", artifact="obo", reason="missing_directory"
+        )
 
     # Snapshot external API cache into the run (02-external.tar.gz).
     # The shared warm cache at s3://bucket/external/ is the source of truth for
@@ -1179,18 +1418,16 @@ def promote_to_production(
     ext_dir = _external_dir(run_name)
     if ext_dir.is_dir():
         s3_ext = f"{run_prefix}/02-external.tar.gz"
-        logger.info(f"Compressing and snapshotting external cache → {s3_ext}")
-        _s3_upload_tar(ext_dir, s3_ext)
+        stats = _s3_upload_tar(ext_dir, s3_ext, artifact="external")
+        objects += 1
+        total_bytes += stats["bytes"]
     else:
-        logger.warning(f"{ext_dir.name}/ not found — skipping external cache snapshot")
+        _events.warning(
+            "artifact_upload_skipped", artifact="external", reason="missing_directory"
+        )
 
     # Build and upload build-info.txt
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True
-        ).strip()
-    except Exception:
-        commit = "unknown"
+    commit = _git_commit()
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     build_info_lines = [
@@ -1224,14 +1461,25 @@ def promote_to_production(
                 size_str = f"{size:,} bytes" if size is not None else "missing"
                 build_info_lines.append(f"  {fname}: {size_str}")
         except Exception as exc:
-            logger.warning(f"Could not read fetch-info.json: {exc}")
+            # Log and continue: build-info.txt then loses the fetch provenance.
+            _events.warning(
+                "fetch_info_unreadable",
+                source="local",
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
 
     try:
         pom = (REPO_ROOT / "pom.xml").read_text()
         java_version = re.search(r"<version>([^<]+)</version>", pom).group(1).strip()
         build_info_lines.append(f"Java version: {java_version}")
-    except Exception:
-        pass
+    except Exception as exc:
+        _events.warning(
+            "build_version_unavailable",
+            component="java",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
     try:
         pyproject = (REPO_ROOT / "python" / "pyproject.toml").read_text()
         py_version = (
@@ -1240,8 +1488,13 @@ def promote_to_production(
             .strip()
         )
         build_info_lines.append(f"Python version: {py_version}")
-    except Exception:
-        pass
+    except Exception as exc:
+        _events.warning(
+            "build_version_unavailable",
+            component="python",
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
 
     build_info_path = REPO_ROOT / "build-info.txt"
     build_info_path.write_text("\n".join(build_info_lines) + "\n")
@@ -1258,8 +1511,16 @@ def promote_to_production(
             key,
             ExtraArgs={"ACL": "private", **sse_args},
         )
+        objects += 1
+        total_bytes += build_info_path.stat().st_size
 
-    logger.info(f"All artifacts promoted to {run_prefix}/")
+    _events.info(
+        "production_promotion_finished",
+        run_name=run_name,
+        objects=objects,
+        bytes=total_bytes,
+        duration_ms=_ms(started),
+    )
 
 
 # ── Flow ───────────────────────────────────────────────────────────────────
@@ -1275,6 +1536,308 @@ def _set_arango_port(port: int) -> None:
     """
     globals()["ARANGO_DB_PORT"] = port
     _common_mod.ARANGO_DB_PORT = port
+
+
+def _run_etl(
+    run_ontology: bool,
+    force_ontology: bool,
+    run_results: bool,
+    force_results: bool,
+    run_archive: bool,
+    force_archive: bool,
+    java_opts: str,
+    run_name: str,
+    summary: dict,
+) -> None:
+    """Run the phases of :func:`nlm_ckn_etl`, recording them in ``summary``.
+
+    Logs ``config_resolved`` once, then ``phase_started`` and ``phase_finished``
+    (or ``phase_skipped``) for each phase.  ``summary`` receives the ``phase`` in
+    progress, the finished phases' ``durations`` and the ``skipped`` phases.
+    """
+    if not any(
+        [
+            run_ontology,
+            force_ontology,
+            run_results,
+            force_results,
+            run_archive,
+            force_archive,
+        ]
+    ):
+        raise ValueError(
+            "No stage flags set — nothing to do.  Pass at least one of: "
+            "run_ontology, force_ontology, run_results, force_results, "
+            "run_archive, force_archive."
+        )
+
+    arango_db_password = _get_or_create_arango_password()
+    arango_db_home = ARANGO_DB_HOME
+    run_name = run_name or os.getenv("CKN_RUN", "full")
+
+    # Resolve the JAR and derive its content key upfront.  The key is used to
+    # locate the matching baseline dump in S3 — ensuring the dump and the JAR
+    # that produced it are always stored and retrieved together.
+    jar_key = ensure_jar()
+
+    _events.info(
+        "config_resolved",
+        run_name=run_name,
+        s3_enabled=bool(S3_BUCKET),
+        arango_local=ARANGO_DB_IS_LOCAL,
+        run_ontology=run_ontology,
+        force_ontology=force_ontology,
+        run_results=run_results,
+        force_results=force_results,
+        run_archive=run_archive,
+        force_archive=force_archive,
+        java_opts=java_opts,
+        jar_key=jar_key,
+        git_commit=_git_commit(),
+        fetch_code_hash=_fetch_code_hash(),
+        flow_run_id=_common_mod.flow_run.id,
+        **_fields(batch_job_id=os.getenv("AWS_BATCH_JOB_ID") or None),
+    )
+
+    # Baseline dump: keyed by JAR content hash so the dump and the JAR that
+    # produced it are always associated.  Written at the end of Phase 1;
+    # restored at the start of Phase 2.
+    baseline_dump_dir = REPO_ROOT / "data" / f"arangodump-baseline-{jar_key}"
+    # Results dump: ontology + results state, keyed by JAR hash and run name.
+    # Written at the end of Phase 2; restored at the start of Phase 3 when
+    # archiving standalone so each phase has its own restorable save point.
+    results_dump_dir = REPO_ROOT / "data" / f"arangodump-results-{jar_key}-{run_name}"
+    # Golden dump: written near the end of Phase 3; uploaded to production S3.
+    golden_dump_dir = REPO_ROOT / "data" / f"arangodump-golden-{run_name}"
+
+    # ── Phase 1: Upstream Build ────────────────────────────────────────────
+    phase1_started_arangodb = False
+    # Whether the live ArangoDB already holds this run's Phase 2 result state
+    # (set when Phase 2 runs in this same invocation).  Phase 3 uses it to skip
+    # a redundant restore of the results dump.
+    phase2_db_is_current = False
+    if run_ontology or force_ontology:
+        if baseline_dump_dir.is_dir() and not force_ontology:
+            # Use force_ontology=True to force a full rebuild.
+            summary["skipped"].append("ontology")
+            _events.info(
+                "phase_skipped",
+                phase="ontology",
+                reason="dump_exists",
+                force=False,
+                jar_key=jar_key,
+            )
+        else:
+            with _phase("ontology", summary, jar_key=jar_key) as finish:
+                post_github_deployment_status(
+                    state="in_progress",
+                    description="[3/3] ETL Phase 1: building ontology graph",
+                )
+                if ARANGO_DB_IS_LOCAL:
+                    # Wipe ArangoDB and start fresh so OntologyGraphBuilder has a
+                    # clean slate.  The stopped container's data dir is removed so
+                    # no stale collections carry over.
+                    stop_arangodb()
+                    _wipe_arangodb_data(arango_db_home)
+                    actual_port = start_arangodb(arango_db_home, arango_db_password)
+                    _set_arango_port(actual_port)
+                    phase1_started_arangodb = True
+                require_arangodb()
+                download_ontologies(arango_db_password, java_opts)
+                slim_ontologies(arango_db_password, java_opts)
+                build_ontology_graph(arango_db_password, java_opts)
+
+                # Save the ontology database state as the baseline dump, keyed by
+                # JAR hash.  Phase 2 restores from here, so repeated results runs
+                # are cheap and always use a compatible baseline.
+                if baseline_dump_dir.is_dir():
+                    shutil.rmtree(baseline_dump_dir)
+                dump_arangodb(baseline_dump_dir, arango_db_password, label="baseline")
+                # Capture the ontology named-graph (and analyzer) definitions next to
+                # the dump.  arangodump excludes the _graphs system collection, so
+                # without this sidecar the KN-Ontologies-v2.0 edge definitions are
+                # lost on restore and Phase 2 would rebuild the graph from results
+                # edges only — starving InducedSubgraphBuilder of the ontology edges.
+                export_graphs_and_analyzers(baseline_dump_dir, arango_db_password)
+                sync_baseline_dump_to_s3(baseline_dump_dir, jar_key)
+                finish["dump"] = baseline_dump_dir.name
+                finish["dump_bytes"] = _dir_bytes(baseline_dump_dir)
+
+    # Decide which phases actually run.  A phase is skipped when its dump
+    # already exists and the matching force flag is not set, so the ArangoDB
+    # start/wipe below and the phase body both no-op when there is nothing to
+    # rebuild (this is what makes --force-results / --force-archive meaningful).
+    run_phase2 = run_results or force_results
+    if run_phase2 and results_dump_dir.is_dir() and not force_results:
+        summary["skipped"].append("results")
+        _events.info(
+            "phase_skipped",
+            phase="results",
+            reason="dump_exists",
+            force=False,
+            jar_key=jar_key,
+            run_name=run_name,
+        )
+        run_phase2 = False
+
+    run_phase3 = run_archive or force_archive
+    if run_phase3 and golden_dump_dir.is_dir() and not force_archive:
+        summary["skipped"].append("archive")
+        _events.info(
+            "phase_skipped",
+            phase="archive",
+            reason="dump_exists",
+            force=False,
+            run_name=run_name,
+        )
+        run_phase3 = False
+
+    # ── Ensure ArangoDB is running for Phase 2/3 when Phase 1 didn't start it ──
+    # Covers --run-results and/or --run-archive, and --run-ontology when the
+    # baseline already existed and Phase 1 was a no-op.  Archive is included
+    # because Phase 3 now restores the results dump into a fresh instance, so
+    # archive-only no longer depends on Phase 2 having populated a live database.
+    if (
+        ARANGO_DB_IS_LOCAL
+        and not phase1_started_arangodb
+        and (run_phase2 or run_phase3)
+    ):
+        # Stop and remove any running container BEFORE wiping.  Otherwise the
+        # rmtree pulls the bind-mounted data dir out from under a live
+        # container (its mount goes stale → ArangoDB can no longer write), and
+        # start_arangodb would then reuse that broken container instead of
+        # starting fresh.  Mirrors the Phase 1 stop→wipe→start ordering.
+        stop_arangodb()
+        # Wipe ArangoDB data (bind-mount dir or named Docker volume) before
+        # starting so ArangoDB initialises fresh with the current password.
+        # Without this, ArangoDB ignores ARANGO_ROOT_PASSWORD on restart and
+        # keeps the password baked into the existing data, causing a 401 if
+        # the password was regenerated (e.g. in a new Batch container).
+        _wipe_arangodb_data(arango_db_home)
+        actual_port = start_arangodb(arango_db_home, arango_db_password)
+        _set_arango_port(actual_port)
+
+    # ── Phase 2: Iterative Refinement ─────────────────────────────────────
+    if run_phase2:
+        with _phase("results", summary, jar_key=jar_key, run_name=run_name) as finish:
+            post_github_deployment_status(
+                state="in_progress",
+                description="[3/3] ETL Phase 2: writing tuples and building graphs",
+            )
+
+            # Guard: require baseline dump before restoring — pull from S3 if missing locally.
+            # Uses jar_key so we always restore the dump produced by this exact JAR.
+            sync_baseline_dump_from_s3(baseline_dump_dir, jar_key)
+            if not baseline_dump_dir.is_dir():
+                raise RuntimeError(
+                    f"Baseline dump not found for jar_key={jar_key}: {baseline_dump_dir.name}/\n"
+                    "Run Phase 1 first (--run-ontology) to build and dump the "
+                    "ontology graph with the current JAR, then re-run with --run-results."
+                )
+
+            # Pull inputs from S3 (no-op in local mode)
+            sync_results_from_s3(run_name=run_name)  # flat release dir
+            sync_external_from_s3(run_name=run_name)  # external API cache from fetcher.py
+
+            validate_release_dir(run_name=run_name)
+            validate_external_files(run_name=run_name)
+            _log_source_versions(run_name)
+
+            require_arangodb()
+
+            # Restore the baseline so this phase is fully repeatable.
+            # Any data written by a previous Phase 2 run is discarded here.
+            restore_arangodb(baseline_dump_dir, arango_db_password)
+
+            # Recreate the ontology named graph from the baseline sidecar (the dump
+            # excludes _graphs).  Must run before build_results_graph so
+            # ResultsGraphBuilder.createOrGetGraph extends the full KN-Ontologies-v2.0
+            # definition instead of creating a results-only one.  Whether Phase 1 ran
+            # in this invocation or not, the graph definition is now complete.
+            import_graphs_from_sidecar(baseline_dump_dir, arango_db_password)
+
+            # Clear the tuples directory before writing fresh output
+            tuples_dir = REPO_ROOT / "data" / f"tuples-{run_name}"
+            tuples_dir.mkdir(parents=True, exist_ok=True)
+            for f in tuples_dir.glob("*.json"):
+                f.unlink()
+
+            write_tuples(arango_db_password, run_name=run_name)
+
+            sync_tuples_to_s3(run_name=run_name)  # persist tuple output
+            validate_tuple_files(run_name=run_name)
+            tuple_files = list(tuples_dir.glob("*.json"))
+            finish["tuple_files"] = len(tuple_files)
+            finish["tuple_bytes"] = sum(f.stat().st_size for f in tuple_files)
+
+            # Load result tuples into the ontology graph, then create its analyzers
+            # and views now that Cell-KN-Ontologies is fully populated.  The induced
+            # subgraph is built in Phase 3 from this state.
+            build_results_graph(arango_db_password, java_opts, run_name=run_name)
+            create_analyzers_and_views(arango_db_password, "Cell-KN-Ontologies")
+
+            # Save the ontology + results state as the results dump, keyed by
+            # jar_key + run, so Phase 3 can restore it without re-running Phase 2.
+            if results_dump_dir.is_dir():
+                shutil.rmtree(results_dump_dir)
+            dump_arangodb(results_dump_dir, arango_db_password, label="results")
+            # Capture named-graph definitions next to the dump (arangodump excludes
+            # the _graphs system collection); Phase 3 recreates them after restoring.
+            export_graphs_and_analyzers(results_dump_dir, arango_db_password)
+            sync_results_dump_to_s3(results_dump_dir, jar_key, run_name)
+            phase2_db_is_current = True
+            finish["dump"] = results_dump_dir.name
+            finish["dump_bytes"] = _dir_bytes(results_dump_dir)
+
+    # ── Phase 3: Production Handoff ────────────────────────────────────────
+    if run_phase3:
+        with _phase("archive", summary, jar_key=jar_key, run_name=run_name) as finish:
+            post_github_deployment_status(
+                state="in_progress",
+                description="[3/3] ETL Phase 3: inducing subgraph and promoting to production",
+            )
+            require_arangodb()
+
+            # When Phase 2 did not run in this invocation, restore the results dump
+            # so Phase 3 is self-contained (pull from S3 if missing locally).
+            # arangorestore does not reapply analyzers — they live in the _analyzers
+            # system collection, which the dump excludes — so recreate the ontology
+            # analyzers/views after restoring.
+            if not phase2_db_is_current:
+                sync_results_dump_from_s3(results_dump_dir, jar_key, run_name)
+                if not results_dump_dir.is_dir():
+                    raise RuntimeError(
+                        f"Results dump not found for jar_key={jar_key}, run={run_name}: "
+                        f"{results_dump_dir.name}/\n"
+                        "Run Phase 2 first (--run-results) to write tuples and build "
+                        "the results graph, then re-run with --run-archive."
+                    )
+                restore_arangodb(results_dump_dir, arango_db_password)
+                # Recreate named graphs the restore dropped (the _graphs system
+                # collection is excluded from the dump) so InducedSubgraphBuilder
+                # can load KN-Ontologies-v2.0 by name.
+                import_graphs_from_sidecar(results_dump_dir, arango_db_password)
+                create_analyzers_and_views(arango_db_password, "Cell-KN-Ontologies")
+
+            # Induce the phenotype subgraph from the ontology + results graph, then
+            # create its analyzers and views now that Cell-KN-Phenotypes is built.
+            build_induced_subgraph(arango_db_password, java_opts)
+            create_analyzers_and_views(arango_db_password, "Cell-KN-Phenotypes")
+
+            # Dump the final, fully-built database as the golden artifact.
+            if golden_dump_dir.is_dir():
+                shutil.rmtree(golden_dump_dir)
+            dump_arangodb(golden_dump_dir, arango_db_password, label="golden")
+            export_graphs_and_analyzers(golden_dump_dir, arango_db_password)
+
+            # Promote all production artifacts to a versioned S3 path.
+            # The baseline dump is NOT re-uploaded here — it lives permanently at
+            # s3://bucket/baselines/<jar_key>/ from the end of Phase 1.
+            promote_to_production(
+                golden_dump_dir, arango_db_password, jar_key=jar_key, run_name=run_name
+            )
+            finish["dump"] = golden_dump_dir.name
+            finish["dump_bytes"] = _dir_bytes(golden_dump_dir)
 
 
 @flow(name="nlm-ckn-etl", log_prints=True)
@@ -1335,274 +1898,47 @@ def nlm_ckn_etl(
         Run name (selects ``data/results-<name>/`` for tuple writers and
         results sources).  Defaults to ``$CKN_RUN`` or ``'full'``.
     """
-    logger = get_run_logger()
-
-    if not any(
-        [
+    started = time.monotonic()
+    summary: dict = {"phase": None, "durations": {}, "phases": {}, "skipped": []}
+    try:
+        _run_etl(
             run_ontology,
             force_ontology,
             run_results,
             force_results,
             run_archive,
             force_archive,
-        ]
-    ):
-        raise ValueError(
-            "No stage flags set — nothing to do.  Pass at least one of: "
-            "run_ontology, force_ontology, run_results, force_results, "
-            "run_archive, force_archive."
+            java_opts,
+            run_name,
+            summary,
         )
-
-    arango_db_password = _get_or_create_arango_password()
-    arango_db_home = ARANGO_DB_HOME
-    run_name = run_name or os.getenv("CKN_RUN", "full")
-
-    if S3_BUCKET:
-        logger.info(f"S3 mode: bucket={S3_BUCKET}")
-    else:
-        logger.info("Local mode: S3_BUCKET not set")
-
-    # Resolve the JAR and derive its content key upfront.  The key is used to
-    # locate the matching baseline dump in S3 — ensuring the dump and the JAR
-    # that produced it are always stored and retrieved together.
-    jar_key = ensure_jar()
-
-    # Baseline dump: keyed by JAR content hash so the dump and the JAR that
-    # produced it are always associated.  Written at the end of Phase 1;
-    # restored at the start of Phase 2.
-    baseline_dump_dir = REPO_ROOT / "data" / f"arangodump-baseline-{jar_key}"
-    # Results dump: ontology + results state, keyed by JAR hash and run name.
-    # Written at the end of Phase 2; restored at the start of Phase 3 when
-    # archiving standalone so each phase has its own restorable save point.
-    results_dump_dir = REPO_ROOT / "data" / f"arangodump-results-{jar_key}-{run_name}"
-    # Golden dump: written near the end of Phase 3; uploaded to production S3.
-    golden_dump_dir = REPO_ROOT / "data" / f"arangodump-golden-{run_name}"
-
-    # ── Phase 1: Upstream Build ────────────────────────────────────────────
-    phase1_started_arangodb = False
-    # Whether the live ArangoDB already holds this run's Phase 2 result state
-    # (set when Phase 2 runs in this same invocation).  Phase 3 uses it to skip
-    # a redundant restore of the results dump.
-    phase2_db_is_current = False
-    if run_ontology or force_ontology:
-        if baseline_dump_dir.is_dir() and not force_ontology:
-            logger.info(
-                f"Baseline dump already exists at {baseline_dump_dir.name}/ "
-                f"(jar_key={jar_key}); use force_ontology=True to force a full rebuild"
-            )
-        else:
-            logger.info("=== Phase 1: Upstream Build (Ontology) ===")
-            post_github_deployment_status(
-                state="in_progress",
-                description="[3/3] ETL Phase 1: building ontology graph",
-            )
-            if ARANGO_DB_IS_LOCAL:
-                # Wipe ArangoDB and start fresh so OntologyGraphBuilder has a
-                # clean slate.  The stopped container's data dir is removed so
-                # no stale collections carry over.
-                stop_arangodb()
-                _wipe_arangodb_data(arango_db_home, logger)
-                actual_port = start_arangodb(arango_db_home, arango_db_password)
-                _set_arango_port(actual_port)
-                phase1_started_arangodb = True
-            else:
-                logger.info(
-                    f"Remote ArangoDB at {arango_db_url()} — "
-                    "skipping container start/stop and data-dir wipe"
-                )
-            require_arangodb()
-            download_ontologies(arango_db_password, java_opts)
-            slim_ontologies(arango_db_password, java_opts)
-            build_ontology_graph(arango_db_password, java_opts)
-
-            # Save the ontology database state as the baseline dump, keyed by
-            # JAR hash.  Phase 2 restores from here, so repeated results runs
-            # are cheap and always use a compatible baseline.
-            if baseline_dump_dir.is_dir():
-                shutil.rmtree(baseline_dump_dir)
-            dump_arangodb(baseline_dump_dir, arango_db_password, label="baseline")
-            # Capture the ontology named-graph (and analyzer) definitions next to
-            # the dump.  arangodump excludes the _graphs system collection, so
-            # without this sidecar the KN-Ontologies-v2.0 edge definitions are
-            # lost on restore and Phase 2 would rebuild the graph from results
-            # edges only — starving InducedSubgraphBuilder of the ontology edges.
-            export_graphs_and_analyzers(baseline_dump_dir, arango_db_password)
-            sync_baseline_dump_to_s3(baseline_dump_dir, jar_key)
-            logger.info(
-                f"Phase 1 complete — baseline dump: {baseline_dump_dir.name}/ "
-                f"(jar_key={jar_key})"
-            )
-
-    # Decide which phases actually run.  A phase is skipped when its dump
-    # already exists and the matching force flag is not set, so the ArangoDB
-    # start/wipe below and the phase body both no-op when there is nothing to
-    # rebuild (this is what makes --force-results / --force-archive meaningful).
-    run_phase2 = run_results or force_results
-    if run_phase2 and results_dump_dir.is_dir() and not force_results:
-        logger.info(
-            f"Results dump already exists at {results_dump_dir.name}/ "
-            f"(jar_key={jar_key}, run={run_name}); use force_results=True to rebuild"
+    except Exception as exc:
+        _events.error(
+            "run_failed",
+            phase=summary["phase"],
+            task=_failing_task(exc),
+            error_type=type(exc).__name__,
+            error=str(exc),
+            duration_ms=_ms(started),
         )
-        run_phase2 = False
-
-    run_phase3 = run_archive or force_archive
-    if run_phase3 and golden_dump_dir.is_dir() and not force_archive:
-        logger.info(
-            f"Golden dump already exists at {golden_dump_dir.name}/ "
-            f"(run={run_name}); use force_archive=True to rebuild"
-        )
-        run_phase3 = False
-
-    # ── Ensure ArangoDB is running for Phase 2/3 when Phase 1 didn't start it ──
-    # Covers --run-results and/or --run-archive, and --run-ontology when the
-    # baseline already existed and Phase 1 was a no-op.  Archive is included
-    # because Phase 3 now restores the results dump into a fresh instance, so
-    # archive-only no longer depends on Phase 2 having populated a live database.
-    if (
-        ARANGO_DB_IS_LOCAL
-        and not phase1_started_arangodb
-        and (run_phase2 or run_phase3)
-    ):
-        # Stop and remove any running container BEFORE wiping.  Otherwise the
-        # rmtree pulls the bind-mounted data dir out from under a live
-        # container (its mount goes stale → ArangoDB can no longer write), and
-        # start_arangodb would then reuse that broken container instead of
-        # starting fresh.  Mirrors the Phase 1 stop→wipe→start ordering.
-        stop_arangodb()
-        # Wipe ArangoDB data (bind-mount dir or named Docker volume) before
-        # starting so ArangoDB initialises fresh with the current password.
-        # Without this, ArangoDB ignores ARANGO_ROOT_PASSWORD on restart and
-        # keeps the password baked into the existing data, causing a 401 if
-        # the password was regenerated (e.g. in a new Batch container).
-        _wipe_arangodb_data(arango_db_home, logger)
-        actual_port = start_arangodb(arango_db_home, arango_db_password)
-        _set_arango_port(actual_port)
-
-    # ── Phase 2: Iterative Refinement ─────────────────────────────────────
-    if run_phase2:
-        logger.info("=== Phase 2: Iterative Refinement (Results) ===")
-        post_github_deployment_status(
-            state="in_progress",
-            description="[3/3] ETL Phase 2: writing tuples and building graphs",
-        )
-
-        # Guard: require baseline dump before restoring — pull from S3 if missing locally.
-        # Uses jar_key so we always restore the dump produced by this exact JAR.
-        sync_baseline_dump_from_s3(baseline_dump_dir, jar_key)
-        if not baseline_dump_dir.is_dir():
-            raise RuntimeError(
-                f"Baseline dump not found for jar_key={jar_key}: {baseline_dump_dir.name}/\n"
-                "Run Phase 1 first (--run-ontology) to build and dump the "
-                "ontology graph with the current JAR, then re-run with --run-results."
-            )
-
-        # Pull inputs from S3 (no-op in local mode)
-        sync_results_from_s3(run_name=run_name)  # flat release dir
-        sync_external_from_s3(run_name=run_name)  # external API cache from fetcher.py
-
-        validate_release_dir(run_name=run_name)
-        validate_external_files(run_name=run_name)
-
-        require_arangodb()
-
-        # Restore the baseline so this phase is fully repeatable.
-        # Any data written by a previous Phase 2 run is discarded here.
-        restore_arangodb(baseline_dump_dir, arango_db_password)
-
-        # Recreate the ontology named graph from the baseline sidecar (the dump
-        # excludes _graphs).  Must run before build_results_graph so
-        # ResultsGraphBuilder.createOrGetGraph extends the full KN-Ontologies-v2.0
-        # definition instead of creating a results-only one.  Whether Phase 1 ran
-        # in this invocation or not, the graph definition is now complete.
-        import_graphs_from_sidecar(baseline_dump_dir, arango_db_password)
-
-        # Clear the tuples directory before writing fresh output
-        tuples_dir = REPO_ROOT / "data" / f"tuples-{run_name}"
-        tuples_dir.mkdir(parents=True, exist_ok=True)
-        for f in tuples_dir.glob("*.json"):
-            f.unlink()
-
-        write_tuples(arango_db_password, run_name=run_name)
-
-        sync_tuples_to_s3(run_name=run_name)  # persist tuple output
-        validate_tuple_files(run_name=run_name)
-
-        # Load result tuples into the ontology graph, then create its analyzers
-        # and views now that Cell-KN-Ontologies is fully populated.  The induced
-        # subgraph is built in Phase 3 from this state.
-        build_results_graph(arango_db_password, java_opts, run_name=run_name)
-        create_analyzers_and_views(arango_db_password, "Cell-KN-Ontologies")
-
-        # Save the ontology + results state as the results dump, keyed by
-        # jar_key + run, so Phase 3 can restore it without re-running Phase 2.
-        if results_dump_dir.is_dir():
-            shutil.rmtree(results_dump_dir)
-        dump_arangodb(results_dump_dir, arango_db_password, label="results")
-        # Capture named-graph definitions next to the dump (arangodump excludes
-        # the _graphs system collection); Phase 3 recreates them after restoring.
-        export_graphs_and_analyzers(results_dump_dir, arango_db_password)
-        sync_results_dump_to_s3(results_dump_dir, jar_key, run_name)
-        phase2_db_is_current = True
-
-        logger.info(
-            f"Phase 2 complete — results dump: {results_dump_dir.name}/ "
-            f"(jar_key={jar_key}, run={run_name})"
-        )
-
-    # ── Phase 3: Production Handoff ────────────────────────────────────────
-    if run_phase3:
-        logger.info("=== Phase 3: Production Handoff ===")
-        post_github_deployment_status(
-            state="in_progress",
-            description="[3/3] ETL Phase 3: inducing subgraph and promoting to production",
-        )
-        require_arangodb()
-
-        # When Phase 2 did not run in this invocation, restore the results dump
-        # so Phase 3 is self-contained (pull from S3 if missing locally).
-        # arangorestore does not reapply analyzers — they live in the _analyzers
-        # system collection, which the dump excludes — so recreate the ontology
-        # analyzers/views after restoring.
-        if not phase2_db_is_current:
-            sync_results_dump_from_s3(results_dump_dir, jar_key, run_name)
-            if not results_dump_dir.is_dir():
-                raise RuntimeError(
-                    f"Results dump not found for jar_key={jar_key}, run={run_name}: "
-                    f"{results_dump_dir.name}/\n"
-                    "Run Phase 2 first (--run-results) to write tuples and build "
-                    "the results graph, then re-run with --run-archive."
-                )
-            restore_arangodb(results_dump_dir, arango_db_password)
-            # Recreate named graphs the restore dropped (the _graphs system
-            # collection is excluded from the dump) so InducedSubgraphBuilder
-            # can load KN-Ontologies-v2.0 by name.
-            import_graphs_from_sidecar(results_dump_dir, arango_db_password)
-            create_analyzers_and_views(arango_db_password, "Cell-KN-Ontologies")
-
-        # Induce the phenotype subgraph from the ontology + results graph, then
-        # create its analyzers and views now that Cell-KN-Phenotypes is built.
-        build_induced_subgraph(arango_db_password, java_opts)
-        create_analyzers_and_views(arango_db_password, "Cell-KN-Phenotypes")
-
-        # Dump the final, fully-built database as the golden artifact.
-        if golden_dump_dir.is_dir():
-            shutil.rmtree(golden_dump_dir)
-        dump_arangodb(golden_dump_dir, arango_db_password, label="golden")
-        export_graphs_and_analyzers(golden_dump_dir, arango_db_password)
-
-        # Promote all production artifacts to a versioned S3 path.
-        # The baseline dump is NOT re-uploaded here — it lives permanently at
-        # s3://bucket/baselines/<jar_key>/ from the end of Phase 1.
-        promote_to_production(
-            golden_dump_dir, arango_db_password, jar_key=jar_key, run_name=run_name
-        )
-
-        logger.info("Phase 3 complete")
+        raise
+    _events.info(
+        "run_finished",
+        outcome="success",
+        duration_ms=_ms(started),
+        phases_run=list(summary["durations"]),
+        phases_skipped=summary["skipped"],
+        phase_durations_ms=summary["durations"],
+        phases=summary["phases"],
+    )
 
 
 # ── CLI entry point ────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    from logging_setup import configure_logging
+
+    configure_logging("etl-pipeline")
     parser = argparse.ArgumentParser(
         description="NLM-CKN ETL pipeline (Prefect) — three-phase",
         formatter_class=argparse.RawDescriptionHelpFormatter,

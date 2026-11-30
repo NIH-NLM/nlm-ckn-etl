@@ -517,13 +517,16 @@ class ValidatorFixtureTestCase(unittest.TestCase):
     def test_no_annotations_without_github_actions(self):
         workspace, tree = self._workspace_tree()
         _, _, err = self._run_main(tree.root, {"GITHUB_WORKSPACE": str(workspace)})
-        self.assertEqual(err, "")
+        # stderr still carries the validator's log lines, but no annotations.
+        self.assertNotIn("::error ", err)
+        self.assertNotIn("::warning ", err)
 
     def test_no_annotations_flag(self):
         workspace, tree = self._workspace_tree()
         env = {"GITHUB_ACTIONS": "true", "GITHUB_WORKSPACE": str(workspace)}
         _, _, err = self._run_main(tree.root, env, "--no-annotations")
-        self.assertEqual(err, "")
+        self.assertNotIn("::error ", err)
+        self.assertNotIn("::warning ", err)
 
     def test_annotations_omit_file_outside_workspace(self):
         _, tree = self._workspace_tree()

@@ -11,7 +11,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 # Make both python/src and python/src/flows importable.
 _SRC = Path(__file__).resolve().parents[1] / "src"
@@ -21,14 +21,6 @@ sys.path.insert(0, str(_SRC))
 import fetch as _fetch_module  # noqa: E402
 import release as _release_module  # noqa: E402
 from _common import parse_refresh_sources  # noqa: E402
-
-
-def _noop_logger():
-    m = MagicMock()
-    m.info = lambda *a, **kw: None
-    m.warning = lambda *a, **kw: None
-    m.error = lambda *a, **kw: None
-    return m
 
 
 class ParseRefreshSourcesTestCase(unittest.TestCase):
@@ -52,16 +44,14 @@ class ParseRefreshSourcesTestCase(unittest.TestCase):
 
 class SourceFlagsTestCase(unittest.TestCase):
     def _fetch_args(self, **kwargs):
-        with patch.object(_fetch_module, "get_run_logger", return_value=_noop_logger()), \
-             patch.object(_fetch_module, "_run_python_script") as run:
+        with patch.object(_fetch_module, "_run_python_script") as run:
             _fetch_module.fetch_external_api_results.fn(**kwargs)
         self.assertEqual(run.call_args[0][0], "DataFetcher.py")
         return run.call_args[1]["extra_args"]
 
     def _transform_runs(self, **kwargs):
         """Return the arguments of each DataTransformer.py run."""
-        with patch.object(_fetch_module, "get_run_logger", return_value=_noop_logger()), \
-             patch.object(_fetch_module, "_run_python_script") as run:
+        with patch.object(_fetch_module, "_run_python_script") as run:
             _fetch_module.transform_external_api_results.fn(**kwargs)
         for call in run.call_args_list:
             self.assertEqual(call[0][0], "DataTransformer.py")
@@ -115,8 +105,7 @@ class ReleaseFlowFetchModeTestCase(unittest.TestCase):
     def _run(self, **kwargs):
         """Run the release flow up to the end of the fetch step."""
         rel = _release_module
-        with patch.object(rel, "get_run_logger", return_value=_noop_logger()), \
-             patch.object(rel, "_read_release_json", return_value={"hubmap_urls": ["u"]}), \
+        with patch.object(rel, "_read_release_json", return_value={"hubmap_urls": ["u"]}), \
              patch.object(rel, "post_github_deployment_status") as status, \
              patch.object(rel, "extract_release_tarball"), \
              patch.object(rel, "sync_release_dir_to_s3"), \
@@ -151,18 +140,16 @@ class ReleaseFlowFetchModeTestCase(unittest.TestCase):
         self.assertIn("[2/3] Fetching external APIs (incremental, refreshing cellxgene)", descriptions)
 
     def test_unknown_fetch_mode_is_rejected(self):
-        with patch.object(_release_module, "get_run_logger", return_value=_noop_logger()):
-            with self.assertRaises(ValueError):
-                _release_module.nlm_ckn_release.fn(
-                    nlm_ckn_tag="v1.0.0-rc.1", fetch_mode="skip"
-                )
+        with self.assertRaises(ValueError):
+            _release_module.nlm_ckn_release.fn(
+                nlm_ckn_tag="v1.0.0-rc.1", fetch_mode="skip"
+            )
 
     def test_unknown_refresh_source_is_rejected(self):
-        with patch.object(_release_module, "get_run_logger", return_value=_noop_logger()):
-            with self.assertRaises(ValueError):
-                _release_module.nlm_ckn_release.fn(
-                    nlm_ckn_tag="v1.0.0-rc.1", refresh_sources="hubmap"
-                )
+        with self.assertRaises(ValueError):
+            _release_module.nlm_ckn_release.fn(
+                nlm_ckn_tag="v1.0.0-rc.1", refresh_sources="hubmap"
+            )
 
 
 class ReleaseConfigTestCase(unittest.TestCase):
