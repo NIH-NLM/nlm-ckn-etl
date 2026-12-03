@@ -380,7 +380,7 @@ class LoaderUtilitiesTestCase(unittest.TestCase):
         df = pd.DataFrame(
             {
                 "clusterName": ["cluster1", "cluster2", "small_cluster"],
-                "clusterSize": [100, 200, 5],
+                "clusterSize": [100, 200, lu.MIN_CLUSTER_SIZE - 1],
                 "NSForest_markers": ["['TP53', 'BRCA1']", "['EGFR']", "['MYC']"],
                 "binary_genes": ["['TP53', 'EGFR']", "['BRCA2']", "['KRAS']"],
             }
@@ -390,7 +390,7 @@ class LoaderUtilitiesTestCase(unittest.TestCase):
         self.assertIn("BRCA1", genes)
         self.assertIn("EGFR", genes)
         self.assertIn("BRCA2", genes)
-        # Small cluster (size 5 < MIN_CLUSTER_SIZE=10) should be excluded
+        # Small cluster (size below MIN_CLUSTER_SIZE) should be excluded
         self.assertNotIn("MYC", genes)
         self.assertNotIn("KRAS", genes)
         # Should be sorted

@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 import pandas as pd
 
+from LoaderUtilities import MIN_CLUSTER_SIZE
 from MappingTupleWriter import create_tuples
 
 
@@ -83,7 +84,7 @@ class MappingTupleWriterTestCase(unittest.TestCase):
 
     def test_skips_small_clusters(self):
         data = self._make_data()
-        data.loc[0, "clusterSize"] = 5
+        data.loc[0, "clusterSize"] = MIN_CLUSTER_SIZE - 1
         tuples = create_tuples(data, self._make_summary())
         self.assertEqual(len(tuples), 0)
 
