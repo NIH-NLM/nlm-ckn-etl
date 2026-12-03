@@ -57,7 +57,7 @@ UBERON_GLOB_RECURSIVE = f"**/{UBERON_GLOB}"
 MANIFEST_NAME = "master_s3_manifest.csv"
 
 # Clusters smaller than this are dropped by every results-consuming writer.
-MIN_CLUSTER_SIZE = 10
+MIN_CLUSTER_SIZE = 5
 
 # ---------------------------------------------------------------------------
 # Required / used columns, per file kind

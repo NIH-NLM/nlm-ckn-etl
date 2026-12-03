@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 import pandas as pd
 
+from LoaderUtilities import MIN_CLUSTER_SIZE
 from NSForestTupleWriter import create_tuples, mean_binary_scores
 
 
@@ -129,7 +130,7 @@ class NSForestTupleWriterTestCase(unittest.TestCase):
 
     def test_skips_small_clusters(self):
         nsf, summary = self._make_data()
-        nsf.loc[0, "clusterSize"] = 5  # Below MIN_CLUSTER_SIZE
+        nsf.loc[0, "clusterSize"] = MIN_CLUSTER_SIZE - 1
         tuples = create_tuples(nsf, summary, ["dvid-001"])
         self.assertEqual(len(tuples), 0)
 
