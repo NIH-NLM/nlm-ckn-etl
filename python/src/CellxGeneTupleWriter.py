@@ -45,7 +45,7 @@ def create_tuples(
     """Create tuples from CELLxGENE metadata.
 
     Produces:
-    - CellSetDatasetDescribedInPublication
+    - CellSetDatasetSourcePublication
     - CSD and PUB vertex annotations
 
     Publications are keyed by DOI, so the datasets of a paper all share
@@ -85,7 +85,7 @@ def create_tuples(
     dataset_organs = dataset_organs or {}
     reference_dataset_version_ids = reference_dataset_version_ids or set()
 
-    # CellSetDataset described_in Publication
+    # CellSetDataset source Publication
     for dataset_version_id, metadata in cellxgene_results.items():
         # Skip cached datasets that no summary mentions (Springbok-LLC/
         # nlm-ckn-etl#171).
@@ -136,9 +136,9 @@ def create_tuples(
             )
             ctx = {"dataset_version_id": dataset_version_id}
 
-            assoc = ASSOCIATION_CLASSES["CellSetDatasetDescribedInPublication"](
+            assoc = ASSOCIATION_CLASSES["CellSetDatasetSourcePublication"](
                 subject=csd,
-                predicate="nlm-ckn:described_in",
+                predicate="nlm-ckn:source",
                 object=pub,
             )
             tuples.extend(association_to_tuples(assoc, ctx, source="CELLxGENE"))
