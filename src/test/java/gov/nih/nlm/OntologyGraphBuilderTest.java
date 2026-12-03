@@ -375,6 +375,17 @@ class OntologyGraphBuilderTest {
     }
 
     @Test
+    void parsePredicate_dctermsSource() {
+        var node = NodeFactory.createURI("http://purl.org/dc/terms/source");
+        Map<String, OntologyElementMap> maps = new HashMap<>();
+        maps.put("ro", new OntologyElementMap());
+
+        var pTuple = OntologyGraphBuilder.parsePredicate(maps, node);
+        assertEquals("dc:source", pTuple.curie());
+        assertEquals("source", pTuple.label());
+    }
+
+    @Test
     void parsePredicate_nonUriThrows() {
         var node = NodeFactory.createLiteralString("not a URI");
         Map<String, OntologyElementMap> maps = new HashMap<>();
@@ -457,8 +468,9 @@ class OntologyGraphBuilderTest {
     }
 
     @Test
-    void normalizeEdgeLabel_describedIn() {
-        assertEquals("DESCRIBED_IN", OntologyGraphBuilder.normalizeEdgeLabel("describedIn"));
+    void normalizeEdgeLabel_source() {
+        // The ckn-schema source relation is mapped to dcterms:source
+        assertEquals("SOURCE", OntologyGraphBuilder.normalizeEdgeLabel("source"));
     }
 
     @Test
