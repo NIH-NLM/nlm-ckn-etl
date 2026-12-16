@@ -245,7 +245,7 @@ def create_tuples(
                 drug_type=drug_type,
                 mechanism_of_action=mechanism,
                 trade_names=", ".join(trade_names_list) if trade_names_list else None,
-                exact_synonym=", ".join(synonyms) if synonyms else None,
+                exact_synonym=synonyms or None,
                 approval_status=drug["drug"].get("maximumClinicalStage"),
                 uniprot_id=uniprot_name,
                 protein=protein_name,

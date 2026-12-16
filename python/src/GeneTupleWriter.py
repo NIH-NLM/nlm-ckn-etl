@@ -72,9 +72,7 @@ def create_tuples(
 
         data = gene_results[gene_entrez_id]
 
-        exact_synonym = data.get("Also_known_as")
-        if isinstance(exact_synonym, list):
-            exact_synonym = ", ".join(str(a) for a in exact_synonym)
+        exact_synonym = [str(a) for a in data.get("Also_known_as") or []] or None
 
         mrna_pro_seq = data.get("mRNA_(NM)_and_protein_(NP)_sequences")
         if isinstance(mrna_pro_seq, list):

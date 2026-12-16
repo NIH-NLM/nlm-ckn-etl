@@ -48,15 +48,13 @@ class GeneTupleWriterTestCase(unittest.TestCase):
         self.assertIn("gene_type", attrs)
         self.assertIn("species", attrs)
 
-    def test_exact_synonym_joined(self):
+    def test_one_triple_per_exact_synonym(self):
         tuples = create_tuples(self._make_data())
-        synonym_tuples = [
-            t for t in tuples
+        synonyms = [
+            str(t[2]) for t in tuples
             if len(t) == 3 and "exact_synonym" in str(t[1])
         ]
-        self.assertEqual(len(synonym_tuples), 1)
-        self.assertIn("NCAD", str(synonym_tuples[0][2]))
-        self.assertNotIn("[", str(synonym_tuples[0][2]))
+        self.assertEqual(synonyms, ["NCAD", "CDw325"])
 
 
 if __name__ == "__main__":
