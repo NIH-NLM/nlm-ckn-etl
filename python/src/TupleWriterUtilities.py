@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, get_args, get_origin
 
 import pandas as pd
 import structlog
@@ -734,13 +734,15 @@ def entity_to_annotation_triples(
         if hasattr(type(value), "model_fields") and not isinstance(value, str):
             continue
         attr_name = _format_field_name(field_name)
-        triples.append(
-            (
-                URIRef(f"{PURLBASE}/{term}"),
-                URIRef(f"{RDFSBASE}#{attr_name}"),
-                Literal(str(value)),
+        # A multivalued field gives one triple per value
+        for item in value if isinstance(value, list) else [value]:
+            triples.append(
+                (
+                    URIRef(f"{PURLBASE}/{term}"),
+                    URIRef(f"{RDFSBASE}#{attr_name}"),
+                    Literal(str(item)),
+                )
             )
-        )
     return triples
 
 
@@ -877,6 +879,26 @@ def association_to_tuples(
     return tuples
 
 
+def _is_list_annotation(annotation: Any) -> bool:
+    """Whether a Pydantic field annotation is a list, as for a multivalued
+    slot (``Optional[list[str]]``)."""
+    return list in (get_origin(annotation), *map(get_origin, get_args(annotation)))
+
+
+# Annotation attribute names of the schema's multivalued slots, which keep
+# one triple per value instead of one per attribute.
+MULTIVALUED_ATTRIBUTES = frozenset(
+    _format_field_name(name)
+    for cls in vars(ckn_module).values()
+    for name, field in getattr(cls, "model_fields", {}).items()
+    if _is_list_annotation(field.annotation)
+)
+
+# Exact synonyms are names, so values that differ only in case are the same
+# synonym, as in OntologyGraphBuilder.SYNONYM_ATTRIBUTES.
+CASE_INSENSITIVE_ATTRIBUTES = frozenset({"exact_synonym"})
+
+
 def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
     """Collapse duplicate vertex annotation triples to the last occurrence.
 
@@ -884,7 +906,10 @@ def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
     starts with ``RDFSBASE + "#"`` — the scheme used by
     ``entity_to_annotation_triples``. For each ``(subject, predicate)``
     pair only the last such triple in input order is kept, so a later
-    non-None value for a given ``(term, attribute)`` wins. Non-annotation
+    non-None value for a given ``(term, attribute)`` wins. A multivalued
+    attribute (``MULTIVALUED_ATTRIBUTES``) is keyed by value as well, so
+    each distinct value is kept once, ignoring case for
+    ``CASE_INSENSITIVE_ATTRIBUTES``. Non-annotation
     tuples (core relationship 3-tuples with OBO predicates, and 5-tuples)
     pass through unchanged and preserve their original ordering.
     """
@@ -893,15 +918,24 @@ def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
     def _is_annotation(t: tuple) -> bool:
         return len(t) == 3 and str(t[1]).startswith(annotation_prefix)
 
-    last_idx: dict[tuple[str, str], int] = {}
+    def _key(t: tuple) -> tuple[str, ...]:
+        attr = str(t[1])[len(annotation_prefix):]
+        if attr in MULTIVALUED_ATTRIBUTES:
+            value = str(t[2])
+            if attr in CASE_INSENSITIVE_ATTRIBUTES:
+                value = value.lower()
+            return str(t[0]), str(t[1]), value
+        return str(t[0]), str(t[1])
+
+    last_idx: dict[tuple[str, ...], int] = {}
     for i, t in enumerate(tuples):
         if _is_annotation(t):
-            last_idx[(str(t[0]), str(t[1]))] = i
+            last_idx[_key(t)] = i
 
     out: list[tuple] = []
     for i, t in enumerate(tuples):
         if _is_annotation(t):
-            if last_idx[(str(t[0]), str(t[1]))] == i:
+            if last_idx[_key(t)] == i:
                 out.append(t)
         else:
             out.append(t)

@@ -303,12 +303,13 @@ class OpenTargetsTupleWriterTestCase(unittest.TestCase):
         self.assertEqual(proteins, [])
 
     def test_drug_synonyms_and_trade_names_labels(self):
-        """Synonyms and trade names arrive as {label: ...} objects and are
-        flattened into comma-joined annotation values."""
+        """Synonyms and trade names arrive as {label: ...} objects. Each
+        synonym is its own annotation value (one may contain ", "); trade
+        names stay comma-joined."""
         ot = self._make_ot_base()
         ot["ENSG00000001626"]["drugs"] = [
             self._make_drug(
-                synonyms=[{"label": "Foo"}, {"label": "Baz"}],
+                synonyms=[{"label": "Foo"}, {"label": "Insulin, human"}],
                 tradeNames=[{"label": "Bar"}, {"label": "Qux"}],
             )
         ]
@@ -316,7 +317,8 @@ class OpenTargetsTupleWriterTestCase(unittest.TestCase):
             ot, self._make_gene_results(), self._make_uniprot_results()
         )
         objects = [str(t[2]) for t in tuples if len(t) == 3]
-        self.assertIn("Foo, Baz", objects)
+        self.assertIn("Foo", objects)
+        self.assertIn("Insulin, human", objects)
         self.assertIn("Bar, Qux", objects)
 
     # ----- Pharmacogenetics tests -----

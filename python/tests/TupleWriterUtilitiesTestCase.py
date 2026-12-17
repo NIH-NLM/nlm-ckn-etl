@@ -437,6 +437,12 @@ class EntityToAnnotationTriplesTestCase(unittest.TestCase):
         self.assertIn("markers", attr_names)
         self.assertNotIn("f_beta_score", attr_names)
 
+    def test_one_triple_per_value_of_a_list_field(self):
+        gene = Gene(gene_symbol="MUC1", exact_synonym=["KL-6", "CD227"])
+        triples = twu.entity_to_annotation_triples(gene, "GS_MUC1")
+        synonyms = [str(t[2]) for t in triples if str(t[1]).endswith("#exact_synonym")]
+        self.assertEqual(synonyms, ["KL-6", "CD227"])
+
     def test_field_name_mapping(self):
         csd = CellSetDataset(
             dataset_identifier="abc",
@@ -503,6 +509,19 @@ class DedupeAnnotationTriplesLastWinsTestCase(unittest.TestCase):
         ann = self._annot("CL_0000235", "label", "macrophage")
         out = twu._dedupe_annotation_triples_last_wins([core, ann, quint, core])
         self.assertEqual(out, [core, ann, quint, core])
+
+    def test_keeps_each_value_of_a_multivalued_attr_once(self):
+        kl6 = self._annot("GS_MUC1", "exact_synonym", "KL-6")
+        cd227 = self._annot("GS_MUC1", "exact_synonym", "CD227")
+        out = twu._dedupe_annotation_triples_last_wins([kl6, cd227, kl6])
+        self.assertEqual(out, [cd227, kl6])
+
+    def test_keeps_one_exact_synonym_per_spelling_ignoring_case(self):
+        upper = self._annot("GS_MUC1", "exact_synonym", "KL-6")
+        cd227 = self._annot("GS_MUC1", "exact_synonym", "CD227")
+        lower = self._annot("GS_MUC1", "exact_synonym", "kl-6")
+        out = twu._dedupe_annotation_triples_last_wins([upper, cd227, lower])
+        self.assertEqual(out, [cd227, lower])
 
     def test_empty_input(self):
         self.assertEqual(twu._dedupe_annotation_triples_last_wins([]), [])
