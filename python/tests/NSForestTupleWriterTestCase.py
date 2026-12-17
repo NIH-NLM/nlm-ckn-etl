@@ -8,6 +8,7 @@ import pandas as pd
 
 from LoaderUtilities import MIN_CLUSTER_SIZE
 from NSForestTupleWriter import create_tuples, mean_binary_scores
+from TupleWriterUtilities import cell_set_key
 
 
 class NSForestTupleWriterTestCase(unittest.TestCase):
@@ -26,7 +27,6 @@ class NSForestTupleWriterTestCase(unittest.TestCase):
             "marker_count": [1],
             "NSForest_markers": ["['TP53']"],
             "binary_genes": ["['TP53', 'BRCA1', 'EGFR']"],
-            "uuid": ["abc123"],
         })
         summary = pd.DataFrame({
             "tissue_ontology_term_id": ["UBERON:0000966"],
@@ -225,7 +225,6 @@ class NSForestTupleWriterTestCase(unittest.TestCase):
             "f_score": [0.9, 0.8],
             "NSForest_markers": ["['TP53']", "['EGFR']"],
             "binary_genes": ["['TP53']", "['EGFR']"],
-            "uuid": ["ua", "ub"],
         })
         summary = pd.DataFrame({"tissue_ontology_term_id": ["UBERON:0000966"]})
         return nsf, summary
@@ -234,7 +233,7 @@ class NSForestTupleWriterTestCase(unittest.TestCase):
         nsf, summary = self._make_data()
         tuples = create_tuples(nsf, summary, ["dvid-001"])
         self.assertEqual(
-            self._is_about_cell_set(tuples), {("CSD_dvid-001", "CS_abc123")}
+            self._is_about_cell_set(tuples), {("CSD_dvid-001", f"CS_{cell_set_key('dvid-001', None, 'T Cell')}")}
         )
 
     def test_multi_dvid_resolves_one_edge_per_cluster(self):
@@ -246,7 +245,10 @@ class NSForestTupleWriterTestCase(unittest.TestCase):
         # Each cell set is described by ONLY its mapped dataset — no fan-out.
         self.assertEqual(
             self._is_about_cell_set(tuples),
-            {("CSD_dv1", "CS_ua"), ("CSD_dv2", "CS_ub")},
+            {
+                ("CSD_dv1", f"CS_{cell_set_key('dv1', None, 'A')}"),
+                ("CSD_dv2", f"CS_{cell_set_key('dv2', None, 'B')}"),
+            },
         )
 
     def test_multi_dvid_unresolved_cluster_raises(self):
@@ -272,7 +274,6 @@ class NSForestDatasetNameTestCase(unittest.TestCase):
             "f_score": [0.716],
             "NSForest_markers": ["['TP53']"],
             "binary_genes": ["['TP53', 'BRCA1']"],
-            "uuid": ["abc123"],
         })
         summary = pd.DataFrame({
             "tissue_ontology_term_id": ["UBERON:0000966"],
@@ -322,7 +323,6 @@ class CellSetDatasetMetadataTestCase(unittest.TestCase):
             "cluster_header": ["author_cell_type"],
             "NSForest_markers": ["['TP53']"],
             "binary_genes": ["['TP53']"],
-            "uuid": ["abc123"],
         })
         summary = pd.DataFrame({
             "tissue_ontology_term_id": ["UBERON:0002048"],
@@ -338,7 +338,7 @@ class CellSetDatasetMetadataTestCase(unittest.TestCase):
             str(t[2])
             for t in tuples
             if len(t) == 3
-            and str(t[0]).endswith("CS_abc123")
+            and str(t[0]).rsplit("/", 1)[-1].startswith("CS_")
             and str(t[1]).endswith(f"#{attribute}")
         ]
         return values[0] if values else None
@@ -462,7 +462,6 @@ class MeanBinaryScoreTestCase(unittest.TestCase):
             "f_score": [0.716],
             "NSForest_markers": ["['ENSG00000141510']"],
             "binary_genes": ["['ENSG00000141510', 'ENSG00000012048']"],
-            "uuid": ["abc123"],
         }
         row.update({k: [v] for k, v in overrides.items()})
         return pd.DataFrame(row)

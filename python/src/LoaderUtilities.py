@@ -5,9 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import os
 from pathlib import Path
-import random
 import re
-import string
 from time import monotonic, sleep
 
 from lxml import etree
@@ -32,8 +30,6 @@ _events = structlog.get_logger(__name__)
 # Organs already reported as having no UBERON root term, so the warning is
 # logged once per organ rather than once per dataset summary.
 _ORGANS_WITHOUT_ROOT = set()
-
-ALPHABET = string.ascii_lowercase + string.digits
 
 OPENTARGETS_RESOURCES = [
     "diseases",
@@ -713,20 +709,6 @@ def get_cl_terms(author_to_cl_paths):
     return cl_terms
 
 
-def get_uuid():
-    """Get an eight character random string.
-
-    Parameters
-    ----------
-    None
-
-    Returns
-    -------
-    An eight character random string.
-    """
-    return "".join(random.choices(ALPHABET, k=12))
-
-
 def as_citation_part(value):
     """Return a citation part as a clean string, or "" if it is missing.
 
@@ -815,7 +797,11 @@ def build_dataset_label(citation, dataset_name):
 
 
 def load_results(results_path):
-    """Load results CSV file and append a UUID.
+    """Load a results CSV file.
+
+    The file is only read.  CellSet, BiomarkerCombination and BinaryGeneSet
+    keys are derived from the results by the tuple writers, so nothing is
+    added to the file and it can be regenerated without changing any key.
 
     Parameters
     ----------
@@ -827,12 +813,7 @@ def load_results(results_path):
     results : pd.DataFrame
         DataFrame containing results
     """
-    results = pd.read_csv(results_path)
-    if "uuid" not in results.columns:
-        results["uuid"] = [get_uuid() for idx in results.index]
-        results.to_csv(results_path)
-        _events.info("results_uuid_added", file=results_path.name, rows=len(results))
-    return results
+    return pd.read_csv(results_path)
 
 
 def hyphenate(iname):

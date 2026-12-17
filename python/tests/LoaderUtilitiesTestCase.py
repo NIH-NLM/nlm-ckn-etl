@@ -13,24 +13,6 @@ import LoaderUtilities as lu
 class LoaderUtilitiesTestCase(unittest.TestCase):
     """Pure unit tests for LoaderUtilities functions."""
 
-    # get_uuid tests
-
-    def test_get_uuid_length(self):
-        """Returns a 12-character string."""
-        uuid = lu.get_uuid()
-        self.assertEqual(len(uuid), 12)
-
-    def test_get_uuid_characters(self):
-        """All characters are lowercase alphanumeric."""
-        uuid = lu.get_uuid()
-        allowed = set(string.ascii_lowercase + string.digits)
-        for c in uuid:
-            self.assertIn(c, allowed)
-
-    def test_get_uuid_uniqueness(self):
-        """Two calls return different values."""
-        self.assertNotEqual(lu.get_uuid(), lu.get_uuid())
-
     # hyphenate tests
 
     def test_hyphenate_space(self):

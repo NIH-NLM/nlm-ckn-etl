@@ -134,15 +134,16 @@ class DatasetFilesLoggingTestCase(unittest.TestCase):
 
 
 class ResultsLoggingTestCase(unittest.TestCase):
-    def test_uuid_column_added_once(self):
+    def test_results_file_is_only_read(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "r.csv"
             pd.DataFrame({"a": [1, 2]}).to_csv(path, index=False)
+            before = path.read_bytes()
             with capture_logs() as logs:
-                lu.load_results(path)
-                lu.load_results(path)
-        event = _one(logs, "results_uuid_added")
-        self.assertEqual((event["file"], event["rows"]), ("r.csv", 2))
+                results = lu.load_results(path)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(results.columns), ["a"])
+        self.assertEqual(logs, [])
 
     def test_gene_names_collected(self):
         with (

@@ -300,7 +300,6 @@ and `NoConsoleOutputTest` rejects `System.out` and `System.err` in Java main.
 | `summary_missing` | WARN | `results_file` |
 | `results_missing_vs_manifest` | WARN | `file`, `results_dir` |
 | `manifest_check_failed` | WARN | `error_type`, `error` |
-| `results_uuid_added` | INFO | `file`, `rows` |
 
 ### Ontology and graph load (Java and Python)
 

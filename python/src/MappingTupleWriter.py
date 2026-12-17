@@ -36,9 +36,12 @@ from ckn_schema.pydantic.ckn_schema import (
 from TupleWriterUtilities import (
     ASSOCIATION_CLASSES,
     RejectTally,
+    as_str,
     association_to_tuples,
     build_cell_set_dataset,
+    cell_set_dataset_identifier,
     cell_set_dataset_name_tuples,
+    cell_set_key,
     curie_to_term,
     get_tuples_dir,
     normalize_doi,
@@ -71,7 +74,7 @@ def create_tuples(
         mapping (``dataset_version_id``, ``cluster_name``, ``skos``,
         ``manual_mapped_cid``, ``cell_ontology_id``) and from NSForest
         (``clusterName``, ``clusterSize``, ``NSForest_markers``,
-        ``binary_genes``, ``uuid``).
+        ``binary_genes``, and optionally ``cluster_header``).
     summary_data : pd.DataFrame
         master_dataset_summary for this results set (one row per
         ``dataset_version_id``), supplying tissue and dataset metadata.
@@ -95,7 +98,6 @@ def create_tuples(
     ensembl_id_to_names = get_gene_ensembl_id_to_names_map()
 
     for _, row in mapping_results.iterrows():
-        uuid = row["uuid"]
         cluster_size = row["clusterSize"]
         if cluster_size < MIN_CLUSTER_SIZE:
             continue
@@ -182,7 +184,24 @@ def create_tuples(
                 else None
             ),
         )
-        ctx = {"uuid": uuid}
+        # The cell set key NSForestTupleWriter derives for the same cluster:
+        # same dataset identifier, cluster header and cluster name.
+        summary_first = summary_row.iloc[0] if not summary_row.empty else None
+        dataset_identifier = cell_set_dataset_identifier(
+            dataset_version_id,
+            summary_first.get("organ") if summary_first is not None else None,
+        )
+        cs_key = cell_set_key(
+            dataset_identifier,
+            as_str(row, "cluster_header")
+            or (
+                as_str(summary_first, "cluster_header")
+                if summary_first is not None
+                else None
+            ),
+            row["clusterName"],
+        )
+        ctx = {"cell_set_key": cs_key}
         annotated = set()
 
         # CellSet composed_primarily_of CellType
@@ -199,7 +218,7 @@ def create_tuples(
 
         # Edge annotation on CS→CellType: the SKOS mapping relation
         # (replaces the old Match / Mapping_method annotations).
-        cs_uri = URIRef(f"{PURLBASE}/CS_{uuid}")
+        cs_uri = URIRef(f"{PURLBASE}/CS_{cs_key}")
         ct_uri = URIRef(f"{PURLBASE}/{cl_term}")
         pred_uri = URIRef(f"{PURLBASE}/RO_0002473")
         skos_val = row.get("skos")
@@ -287,20 +306,18 @@ def main() -> int:
         mapping_results = load_results(cluster_cid_path).sort_values(
             "cluster_name", ignore_index=True
         )
-        # load_results adds a uuid column to every CSV; drop the mapping's so the
-        # merged uuid (the CellSet identity) comes from the NSForest cluster row,
-        # not a colliding uuid_x/uuid_y pair.
-        mapping_results = mapping_results.drop(columns=["uuid"], errors="ignore")
+        # cluster_header comes with the NSForest cluster row, when it has one,
+        # because it is part of the CellSet key.
+        merge_columns = [
+            "clusterName",
+            "clusterSize",
+            "NSForest_markers",
+            "binary_genes",
+        ]
+        if "cluster_header" in nsforest_results.columns:
+            merge_columns.append("cluster_header")
         mapping_results = mapping_results.merge(
-            nsforest_results[
-                [
-                    "clusterName",
-                    "clusterSize",
-                    "NSForest_markers",
-                    "binary_genes",
-                    "uuid",
-                ]
-            ].copy(),
+            nsforest_results[merge_columns].copy(),
             left_on="cluster_name",
             right_on="clusterName",
         )

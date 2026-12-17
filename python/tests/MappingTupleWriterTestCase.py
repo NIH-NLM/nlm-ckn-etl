@@ -8,6 +8,8 @@ import pandas as pd
 
 from LoaderUtilities import MIN_CLUSTER_SIZE
 from MappingTupleWriter import create_tuples
+from NSForestTupleWriter import create_tuples as nsforest_create_tuples
+from TupleWriterUtilities import cell_set_key
 
 
 class MappingTupleWriterTestCase(unittest.TestCase):
@@ -25,7 +27,6 @@ class MappingTupleWriterTestCase(unittest.TestCase):
             "clusterSize": [1718],
             "NSForest_markers": ["['TP53', 'BRCA1']"],
             "binary_genes": ["['TP53', 'BRCA1', 'EGFR']"],
-            "uuid": ["abc123"],
         })
 
     def _make_summary(self):
@@ -123,32 +124,68 @@ class MappingTupleWriterTestCase(unittest.TestCase):
         tuples = create_tuples(self._make_data(), self._heart_summary(), None, {})
         self.assertEqual(self._anatomical_structure(tuples), {"UBERON:0006566"})
 
-    def test_merge_uuid_collision_resolved(self):
-        # Mirrors main(): load_results adds a uuid to BOTH the mapping and the
-        # NSForest frames; the mapping's must be dropped so the merged uuid (the
-        # CellSet identity) resolves to the NSForest cluster's, not uuid_x/uuid_y.
+    def test_merge_carries_cluster_header(self):
+        # Mirrors main(): the mapping is merged with the NSForest cluster rows,
+        # which supply the cluster header the CellSet key is derived from.
         mapping = pd.DataFrame({
-            "dataset_version_id": ["dv-001"],
-            "cluster_name": ["T-Cell"],
+            "dataset_version_id": ["dvid-001"],
+            "cluster_name": ["T Cell"],
             "skos": ["skos:broadMatch"],
             "manual_mapped_cid": ["CL:0000084"],
             "cell_ontology_id": ["CL:0000236"],
-            "uuid": ["mapping-uuid"],
         })
         nsforest = pd.DataFrame({
-            "clusterName": ["T-Cell"],
+            "clusterName": ["T Cell"],
             "clusterSize": [1718],
             "NSForest_markers": ["['TP53']"],
             "binary_genes": ["['TP53']"],
-            "uuid": ["nsforest-uuid"],
+            "cluster_header": ["cell_type"],
         })
-        mapping = mapping.drop(columns=["uuid"], errors="ignore")
         merged = mapping.merge(nsforest, left_on="cluster_name", right_on="clusterName")
-        self.assertIn("uuid", merged.columns)
         tuples = create_tuples(merged, self._make_summary())
-        self.assertGreater(len(tuples), 0)
         blob = " ".join(str(part) for t in tuples for part in t)
-        self.assertIn("nsforest-uuid", blob)
+        self.assertIn(f"CS_{cell_set_key('dvid-001', 'cell_type', 'T Cell')}", blob)
+
+    def test_cell_set_term_matches_the_nsforest_writer(self):
+        # Both writers describe the same cell set, so they must name it alike.
+        mapping_row = pd.DataFrame([{
+            "dataset_version_id": "dvid-001",
+            "cluster_name": "T Cell",
+            "skos": "skos:broadMatch",
+            "manual_mapped_cid": "CL:0000084",
+            "cell_ontology_id": "CL:0000236",
+            "clusterName": "T Cell",
+            "clusterSize": 1718,
+            "NSForest_markers": "['TP53']",
+            "binary_genes": "['TP53']",
+            "cluster_header": "cell_type",
+        }])
+        nsforest = pd.DataFrame({
+            "clusterName": ["T Cell"],
+            "clusterSize": [1718],
+            "f_score": [0.7],
+            "NSForest_markers": ["['TP53']"],
+            "binary_genes": ["['TP53']"],
+            "cluster_header": ["cell_type"],
+        })
+        summary = pd.DataFrame({
+            "dataset_version_id": ["dvid-001"],
+            "tissue_ontology_term_id": ["UBERON:0000966"],
+        })
+
+        def cell_set_terms(tuples):
+            terms = set()
+            for t in tuples:
+                for part in (t[0], t[2]):
+                    term = str(part).rsplit("/", 1)[-1]
+                    if term.startswith("CS_"):
+                        terms.add(term)
+            return terms
+
+        mapped = cell_set_terms(create_tuples(mapping_row, summary))
+        scored = cell_set_terms(nsforest_create_tuples(nsforest, summary, ["dvid-001"]))
+        self.assertEqual(len(mapped), 1)
+        self.assertEqual(mapped, scored)
 
     def test_dataset_named_by_citation_and_dataset_name(self):
         summary = self._make_summary()
