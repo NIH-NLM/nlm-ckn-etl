@@ -126,7 +126,7 @@ class EntityToTermTestCase(unittest.TestCase):
     def test_cell_set_with_context(self):
         cs = CellSet(author_cell_term="T-Cell")
         self.assertEqual(
-            twu.entity_to_term(cs, {"uuid": "abc123"}),
+            twu.entity_to_term(cs, {"cell_set_key": "abc123"}),
             "CS_abc123",
         )
 
@@ -185,14 +185,14 @@ class CellSetDatasetIdentifierTestCase(unittest.TestCase):
     def test_biomarker_combination_with_context(self):
         bmc = BiomarkerCombination(markers="TP53 BRCA1")
         self.assertEqual(
-            twu.entity_to_term(bmc, {"uuid": "xyz789"}),
+            twu.entity_to_term(bmc, {"biomarker_combination_key": "xyz789"}),
             "BMC_xyz789",
         )
 
     def test_binary_gene_set_with_context(self):
         bgs = BinaryGeneSet(markers="TP53 BRCA1 EGFR")
         self.assertEqual(
-            twu.entity_to_term(bgs, {"uuid": "xyz789"}),
+            twu.entity_to_term(bgs, {"binary_gene_set_key": "xyz789"}),
             "BGS_xyz789",
         )
 
@@ -873,3 +873,52 @@ class CellSetDatasetSlotSourcesTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StableKeyTestCase(unittest.TestCase):
+    """The keys of CellSet, BiomarkerCombination and BinaryGeneSet."""
+
+    def test_cell_set_key_is_deterministic(self):
+        self.assertEqual(
+            twu.cell_set_key("dvid__lung", "cell_type", "T Cell"),
+            twu.cell_set_key("dvid__lung", "cell_type", "T Cell"),
+        )
+
+    def test_cell_set_key_depends_on_each_part(self):
+        base = twu.cell_set_key("dvid__lung", "cell_type", "T Cell")
+        self.assertNotEqual(base, twu.cell_set_key("dvid__liver", "cell_type", "T Cell"))
+        self.assertNotEqual(base, twu.cell_set_key("dvid__lung", "subclass", "T Cell"))
+        self.assertNotEqual(base, twu.cell_set_key("dvid__lung", "cell_type", "B Cell"))
+
+    def test_cell_set_key_does_not_confuse_adjacent_parts(self):
+        self.assertNotEqual(
+            twu.cell_set_key("ab", "c", "d"), twu.cell_set_key("a", "bc", "d")
+        )
+
+    def test_cell_set_key_without_a_header(self):
+        self.assertEqual(
+            twu.cell_set_key("d", None, "x"), twu.cell_set_key("d", "", "x")
+        )
+
+    def test_cell_set_key_is_safe_for_arangodb(self):
+        # Cluster names carry characters ArangoDB rejects in a key.
+        key = twu.cell_set_key("d", "h", "CD4+ & ï φ / T cell")
+        self.assertRegex(key, r"^[0-9a-f]{16}$")
+
+    def test_gene_set_keys_ignore_gene_order_and_repeats(self):
+        a = twu.biomarker_combination_key("cs", ["TP53", "BRCA1", "TP53"])
+        b = twu.biomarker_combination_key("cs", ["BRCA1", "TP53"])
+        self.assertEqual(a, b)
+        a = twu.binary_gene_set_key("cs", ["EGFR", "TP53"])
+        self.assertEqual(a, twu.binary_gene_set_key("cs", ["TP53", "EGFR"]))
+
+    def test_gene_set_keys_depend_on_cell_set_and_genes(self):
+        base = twu.biomarker_combination_key("cs1", ["TP53"])
+        self.assertNotEqual(base, twu.biomarker_combination_key("cs2", ["TP53"]))
+        self.assertNotEqual(base, twu.biomarker_combination_key("cs1", ["TP53", "EGFR"]))
+
+    def test_the_same_genes_key_a_marker_set_and_a_binary_set_apart(self):
+        self.assertNotEqual(
+            twu.biomarker_combination_key("cs", ["TP53"]),
+            twu.binary_gene_set_key("cs", ["TP53"]),
+        )

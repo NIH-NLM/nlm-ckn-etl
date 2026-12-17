@@ -42,8 +42,11 @@ from TupleWriterUtilities import (
     as_int,
     as_str,
     association_to_tuples,
+    binary_gene_set_key,
+    biomarker_combination_key,
     build_cell_set_dataset,
     cell_set_dataset_name_tuples,
+    cell_set_key,
     get_predicate_uri,
     get_tuples_dir,
     parse_string_list,
@@ -170,7 +173,7 @@ def create_tuples(
     nsforest_results : pd.DataFrame
         DataFrame containing NSForest results with columns: clusterName,
         clusterSize, f_score, precision, NSForest_markers, binary_genes,
-        uuid. May include a 'median' column from merged silhouette scores,
+        and optionally cluster_header. May include a 'median' column from merged silhouette scores,
         and a 'mean_binary_score' column from merged binary scores.
     summary_data : pd.DataFrame
         DataFrame containing dataset summary with a tissue_ontology_term_id
@@ -281,18 +284,15 @@ def create_tuples(
         )
 
     for _, row in nsforest_results.iterrows():
-        uuid = row["uuid"]
         cluster_name = hyphenate(row["clusterName"])
         cluster_size = row["clusterSize"]
         if cluster_size < MIN_CLUSTER_SIZE:
             continue
 
-        marker_genes = resolve_gene_names(
-            parse_string_list(str(row["NSForest_markers"])), ensembl_id_to_names
-        )
-        binary_genes = resolve_gene_names(
-            parse_string_list(str(row["binary_genes"])), ensembl_id_to_names
-        )
+        raw_marker_genes = parse_string_list(str(row["NSForest_markers"]))
+        raw_binary_genes = parse_string_list(str(row["binary_genes"]))
+        marker_genes = resolve_gene_names(raw_marker_genes, ensembl_id_to_names)
+        binary_genes = resolve_gene_names(raw_binary_genes, ensembl_id_to_names)
 
         bmc = BiomarkerCombination(
             markers=",".join(marker_genes),
@@ -327,6 +327,24 @@ def create_tuples(
                 )
             describing_dvids = list(csd_by_dvid.keys())
         describing_csd = csd_by_dvid[describing_dvids[0]][0]
+
+        # Key the cell set by its identity, and its gene sets by the cell set
+        # and their genes.  The genes are the results' own tokens (Ensembl
+        # ids), not the resolved symbols, so a renamed symbol does not re-key
+        # the gene sets.  MappingTupleWriter derives the cell set key the same
+        # way.
+        cs_key = cell_set_key(
+            describing_csd.dataset_identifier,
+            as_str(row, "cluster_header") or describing_csd.cluster_annotation,
+            row["clusterName"],
+        )
+        ctx = {
+            "cell_set_key": cs_key,
+            "biomarker_combination_key": biomarker_combination_key(
+                cs_key, raw_marker_genes
+            ),
+            "binary_gene_set_key": binary_gene_set_key(cs_key, raw_binary_genes),
+        }
 
         # A dataset is tissue-filtered before clustering, so the dataset's
         # organ is the cell set's organ, matching the derives_from edge below.
@@ -372,7 +390,6 @@ def create_tuples(
             false_negative=as_int(row, "FN"),
             on_target=as_float(row, "onTarget"),
         )
-        ctx = {"uuid": uuid}
         annotated = set()
 
         # CellSet derives_from AnatomicalStructure
@@ -390,7 +407,7 @@ def create_tuples(
             )
             tuples.extend(
                 sampled_tissue_annotation(
-                    f"CS_{uuid}", assoc, uberon_term, sampled_tissue
+                    f"CS_{cs_key}", assoc, uberon_term, sampled_tissue
                 )
             )
 
@@ -449,8 +466,8 @@ def create_tuples(
         )
 
         # Extra edge annotations from raw data columns on CS→BMC edge
-        cs_uri = URIRef(f"{PURLBASE}/CS_{uuid}")
-        bmc_uri = URIRef(f"{PURLBASE}/BMC_{uuid}")
+        cs_uri = URIRef(f"{PURLBASE}/CS_{cs_key}")
+        bmc_uri = URIRef(f"{PURLBASE}/BMC_{ctx['biomarker_combination_key']}")
         pred_uri = URIRef(f"{PURLBASE}/RO_0015004")
         tuples.append(
             (
@@ -563,8 +580,8 @@ def main() -> int:
         # After the silhouette merge, so the column aligns to the merged
         # frame's index.  The binary scores are sparse in prod, and a results
         # set without them simply leaves mean_binary_score empty.
-        # (pd.read_csv, not load_results: the matrix is gene-indexed and has
-        # no cluster rows for load_results to add a uuid column to.)
+        # (pd.read_csv, not load_results: the matrix is gene-indexed, with no
+        # cluster rows.)
         if binary_scores_path:
             binary_scores = pd.read_csv(
                 binary_scores_path[0],
@@ -586,7 +603,7 @@ def main() -> int:
         # describes a cell set.  Single-dataset files need no mapping (the lone
         # dvid is the only dataset that can describe it).
         # (pd.read_csv, not load_results: avoid load_results rewriting the
-        # mapping CSV with a uuid column we do not use here.)
+        # mapping CSV we do not use here.)
         cluster_dvid_map = None
         if len(set(dvids)) > 1:
             if not mapping_path:

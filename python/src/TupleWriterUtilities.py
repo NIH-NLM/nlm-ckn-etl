@@ -5,6 +5,7 @@ functions used by all data-source-specific tuple writer modules.
 """
 
 import ast
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -523,6 +524,53 @@ def get_predicate_uri(association: Association) -> URIRef:
     return URIRef(uri)
 
 
+def _stable_key(*parts: Any) -> str:
+    """Hash ``parts`` into a short, deterministic, ArangoDB-safe key.
+
+    The parts are joined with a separator that cannot appear in a part's
+    text unnoticed, so ("ab", "c") and ("a", "bc") hash differently.  The
+    digest is hex, so free text in the parts (cluster names carry ``&``, ``ï``
+    and ``φ``) can never put a character ArangoDB disallows into a key.
+    """
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(str(part).encode("utf-8"))
+        digest.update(b"\x1f")
+    return digest.hexdigest()[:16]
+
+
+def cell_set_key(
+    dataset_identifier: str, cluster_header: str | None, cluster_name: str
+) -> str:
+    """Key a CellSet by what it is, not by when it was loaded.
+
+    A cell set is one author cluster of one filtered dataset, so the key
+    hashes the dataset identifier, the column the clusters came from, and the
+    cluster's name.  The same results always give the same key, so reruns,
+    clean containers and regenerated results files do not re-key the graph.
+
+    Parameters
+    ----------
+    dataset_identifier : str
+        ``CellSetDataset.dataset_identifier`` of the cell set's dataset.
+    cluster_header : str or None
+        The cluster column of the results (``cluster_header``), or None.
+    cluster_name : str
+        The author's cluster name, as it appears in the results.
+    """
+    return _stable_key("CS", dataset_identifier, cluster_header or "", cluster_name)
+
+
+def biomarker_combination_key(cell_set_key_: str, marker_genes: list[str]) -> str:
+    """Key a BiomarkerCombination by its cell set and its sorted marker genes."""
+    return _stable_key("BMC", cell_set_key_, *sorted(set(marker_genes)))
+
+
+def binary_gene_set_key(cell_set_key_: str, binary_genes: list[str]) -> str:
+    """Key a BinaryGeneSet by its cell set and its sorted binary genes."""
+    return _stable_key("BGS", cell_set_key_, *sorted(set(binary_genes)))
+
+
 def entity_to_term(entity: Any, context: dict[str, Any] | None = None) -> str | None:
     """Convert a Pydantic entity instance to an ArangoDB vertex term.
 
@@ -531,8 +579,10 @@ def entity_to_term(entity: Any, context: dict[str, Any] | None = None) -> str | 
     entity : Any
         A Pydantic entity instance (CellType, Gene, Drug, etc.).
     context : dict, optional
-        Context dict with external identifiers: ``uuid`` for
-        CellSet/BMC/BGS, ``chembl_id`` for Drug.
+        Context dict with external identifiers: ``cell_set_key``,
+        ``biomarker_combination_key`` and ``binary_gene_set_key`` for
+        CellSet, BiomarkerCombination and BinaryGeneSet, ``chembl_id`` for
+        Drug.
 
     Returns
     -------
@@ -558,25 +608,25 @@ def entity_to_term(entity: Any, context: dict[str, Any] | None = None) -> str | 
         return f"PR_{uid}" if uid else None
 
     if isinstance(entity, CellSet):
-        # Key CellSets by uuid only, like BiomarkerCombination/BinaryGeneSet.
-        # The author cell term is retained on the vertex as an attribute, but
-        # is kept out of the key because free-text cluster names can contain
-        # characters ArangoDB disallows in document keys (e.g. & ï φ), which
-        # would otherwise cause the vertex insert to be silently dropped.
-        uuid = ctx.get("uuid")
-        return f"CS_{uuid}" if uuid else None
+        # Key CellSets by a hash of their identity (see cell_set_key).  The
+        # author cell term is retained on the vertex as an attribute, but is
+        # kept out of the key as text because free-text cluster names can
+        # contain characters ArangoDB disallows in document keys (e.g. & ï φ),
+        # which would otherwise cause the vertex insert to be silently dropped.
+        key = ctx.get("cell_set_key")
+        return f"CS_{key}" if key else None
 
     if isinstance(entity, CellSetDataset):
         did = getattr(entity, "dataset_identifier", None)
         return f"CSD_{did}" if did else None
 
     if isinstance(entity, BiomarkerCombination):
-        uuid = ctx.get("uuid")
-        return f"BMC_{uuid}" if uuid else None
+        key = ctx.get("biomarker_combination_key")
+        return f"BMC_{key}" if key else None
 
     if isinstance(entity, BinaryGeneSet):
-        uuid = ctx.get("uuid")
-        return f"BGS_{uuid}" if uuid else None
+        key = ctx.get("binary_gene_set_key")
+        return f"BGS_{key}" if key else None
 
     if isinstance(entity, Publication):
         # Key Publications by DOI, not by the dataset they were harvested
@@ -766,7 +816,7 @@ def association_to_tuples(
     association : Association
         A Pydantic Association subclass instance.
     context : dict, optional
-        Context dict with external identifiers (uuid, chembl_id, etc.).
+        Context dict with external identifiers (cell_set_key, chembl_id, etc.).
     source : str, optional
         Source label for the source quintuple.
     annotated_terms : set[str], optional

@@ -64,7 +64,8 @@ MIN_CLUSTER_SIZE = 5
 # ---------------------------------------------------------------------------
 
 # results_ensg_*.csv — columns the NSForest/Mapping writers access by name.
-# ``uuid`` is intentionally NOT required: load_results adds it if absent.
+# No key column is required: CellSet keys are derived from the dataset, the
+# cluster_header and the clusterName (see TupleWriterUtilities.cell_set_key).
 # ``cluster_header`` is conditionally required (see CLUSTER_HEADER_*).
 NSFOREST_REQUIRED_COLUMNS = [
     "clusterName",
