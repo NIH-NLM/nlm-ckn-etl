@@ -516,6 +516,13 @@ class DedupeAnnotationTriplesLastWinsTestCase(unittest.TestCase):
         out = twu._dedupe_annotation_triples_last_wins([kl6, cd227, kl6])
         self.assertEqual(out, [cd227, kl6])
 
+    def test_keeps_one_exact_synonym_per_spelling_ignoring_case(self):
+        upper = self._annot("GS_MUC1", "exact_synonym", "KL-6")
+        cd227 = self._annot("GS_MUC1", "exact_synonym", "CD227")
+        lower = self._annot("GS_MUC1", "exact_synonym", "kl-6")
+        out = twu._dedupe_annotation_triples_last_wins([upper, cd227, lower])
+        self.assertEqual(out, [cd227, lower])
+
     def test_empty_input(self):
         self.assertEqual(twu._dedupe_annotation_triples_last_wins([]), [])
 

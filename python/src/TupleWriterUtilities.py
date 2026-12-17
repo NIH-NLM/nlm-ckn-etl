@@ -844,6 +844,10 @@ MULTIVALUED_ATTRIBUTES = frozenset(
     if _is_list_annotation(field.annotation)
 )
 
+# Exact synonyms are names, so values that differ only in case are the same
+# synonym, as in OntologyGraphBuilder.SYNONYM_ATTRIBUTES.
+CASE_INSENSITIVE_ATTRIBUTES = frozenset({"exact_synonym"})
+
 
 def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
     """Collapse duplicate vertex annotation triples to the last occurrence.
@@ -854,7 +858,8 @@ def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
     pair only the last such triple in input order is kept, so a later
     non-None value for a given ``(term, attribute)`` wins. A multivalued
     attribute (``MULTIVALUED_ATTRIBUTES``) is keyed by value as well, so
-    each distinct value is kept once. Non-annotation
+    each distinct value is kept once, ignoring case for
+    ``CASE_INSENSITIVE_ATTRIBUTES``. Non-annotation
     tuples (core relationship 3-tuples with OBO predicates, and 5-tuples)
     pass through unchanged and preserve their original ordering.
     """
@@ -864,8 +869,12 @@ def _dedupe_annotation_triples_last_wins(tuples: list[tuple]) -> list[tuple]:
         return len(t) == 3 and str(t[1]).startswith(annotation_prefix)
 
     def _key(t: tuple) -> tuple[str, ...]:
-        if str(t[1])[len(annotation_prefix):] in MULTIVALUED_ATTRIBUTES:
-            return str(t[0]), str(t[1]), str(t[2])
+        attr = str(t[1])[len(annotation_prefix):]
+        if attr in MULTIVALUED_ATTRIBUTES:
+            value = str(t[2])
+            if attr in CASE_INSENSITIVE_ATTRIBUTES:
+                value = value.lower()
+            return str(t[0]), str(t[1]), value
         return str(t[0]), str(t[1])
 
     last_idx: dict[tuple[str, ...], int] = {}
